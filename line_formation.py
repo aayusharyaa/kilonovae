@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
+from jax.scipy.interpolate import RegularGridInterpolator
 from astropy.modeling.physical_models import BlackBody
 from astropy.units import Quantity
 from scipy.integrate import quad
@@ -154,8 +155,8 @@ class Photosphere:
         corr = abs( (1-mu*beta)**2/( (1-beta)*(mu*(mu-beta)+(1-mu**2)*(1-beta**2))) )
         # decide between polar and equatorial ejecta
         tau_ = jnp.where(is_polar,
-                        corr*line.tau_interp_polar((v/c)),
-                        corr*line.tau_interp_eq((v/c)))
+                        corr*line.tau_interp_polar(v),
+                        corr*line.tau_interp_eq(v))
         # check if it's in the line forming regions
         outside_photosphere = (r <= self.r_min) | (r > self.r_max)
         occulted_region = (z < 0) & (p < self.r_min)
@@ -170,12 +171,12 @@ class Photosphere:
         has the following form.
         """
         if mode == 'dilute-LTE':
-            T = self.T_phot_comoving
+            T = self.continuum.temperature.value#self.T_phot_comoving#
             # Lorentzian difference in velocities
-            delta_v = ((v - self.v_phot)/c) / (1 - v*self.v_phot/c**2)
-            delta_factor = 1/(1/jnp.sqrt(1 - delta_v**2) * (1+delta_v))
+            #delta_v = ((v - self.v_phot)/c) / (1 - v*self.v_phot/c**2)
+            #delta_factor = 1/(1/jnp.sqrt(1 - delta_v**2) * (1+delta_v))
             # doppler shifted radiation temperature for this velocity shell 'v'
-            T *= delta_factor
+            #T *= delta_factor
             # the source function would be the diluted Planck function, with doppler shifted temperature
             return W(v, self.v_phot) * (2 * h * nu**3 / c**2) / (jnp.exp(h * nu / (k_B * T)) - 1)
         else:
@@ -185,13 +186,13 @@ class Photosphere:
             return  (2 * h * nu**3 / c**2) / ((g_u * n_l) / (g_l * n_u) - 1)
 
     @jax.jit
-    def S(self, nu, p, z, r, r_min, r_max, v, sob_esc_prob, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0, continuum, mode='level-pop'):
+    def S(self, nu, p, z, r, v, sob_esc_prob, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0, continuum, mode='level-pop'):
         """
         A helper function for calling the source function, and actually checking whether the source function is finite
         in this region. Also gives some choice between which type of source function to assume.
         """
-        outside_photosphere = (r < r_min) | (r > r_max)
-        occulted_region = (z < 0) & (p < r_min)
+        outside_photosphere = (r < self.r_min) | (r > self.r_max)
+        occulted_region = (z < 0) & (p <self.r_min)
         
         mu = z / r
         beta = v/c
@@ -201,12 +202,12 @@ class Photosphere:
             # the level populations are given from the NLTE calculation
             return jnp.where(outside_photosphere | occulted_region,
                             1e-10,
-                            delta_factor**2 * self.source_function(nu, v, z, r, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0, continuum)
+                            self.source_function(nu, v, z, r, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0, continuum)
                             )
         else:
             return jnp.where(outside_photosphere | occulted_region,
                         1e-10,
-                        W(r, r_min)*continuum
+                        W(r, self.r_min)*continuum
                         )
     
     @jax.jit
@@ -234,6 +235,7 @@ class Photosphere:
         x = p * jnp.cos(phi) 
         y = p * jnp.sin(phi)
         # check if it falls within the "polar" cones or not
+        #inside_polar = jnp.zeros_like(z_arr)
         inside_polar = self.is_polar(x, y, z_arr, r_arr)
 
         # For the scattering part, the line summation has to be done in the minus \hat{n} direction (i.e. going inwards
@@ -242,20 +244,20 @@ class Photosphere:
         # and that's just 'z' in the impact geometry.
         order = jnp.argsort(z_arr)[::-1]
         # a helper function, because the S function is a bit long
-        S_i = lambda line, p, z, r, v, inside_polar_ejecta: self.S(nu, p, z, r, self.r_min, self.r_max, v,
+        S_i = lambda line, p, z, r, v, inside_polar_ejecta: self.S(nu, p, z, r, v,
                                                                     jnp.where(inside_polar_ejecta,
-                                                                                line.sob_esc_prob_polar(v/c),
-                                                                                line.sob_esc_prob_eq(v/c)),
+                                                                                line.sob_esc_prob_polar(v),
+                                                                                line.sob_esc_prob_eq(v)),
                                                                     line.g_upper, line.g_lower, line.n_upper, line.n_lower,
                                                                     line.velocity_grid, line.nu_0, continuum)
         
         tau_i = jnp.zeros_like(z_arr)
         _Si = jnp.zeros_like(z_arr)
-        
         for i, line in enumerate(self.line_list):
             tau_i = tau_i.at[i].set(self.tau(line, p, z_arr[i], r_arr[i], v_arr[i], inside_polar[i]))
             _Si = _Si.at[i].set(S_i(line, p, z_arr[i], r_arr[i], v_arr[i], inside_polar[i]))
         
+        # now set the ordering in which the tau and source function terms should be summed up.
         tau_i = jnp.array(tau_i)[order]
         _Si = jnp.array(_Si)[order]
         
@@ -409,9 +411,10 @@ class Photosphere:
     def calc_flux_at_nu(self, nu: float, delta_arr: np.array, line_mask: np.array, p_grid: np.array, B_nu: float):
         F_continuum = jnp.pi * self.r_min**2 * B_nu
         def line_flux():
-            I_vals = jax.vmap(lambda p: p * self.I_emit(p, delta_arr, B_nu))(p_grid)
+            I_vals = jax.vmap(lambda p: p * self.I_emit(nu, p, delta_arr, B_nu))(p_grid)
             return 2*np.pi* jnp.trapezoid(I_vals, p_grid)
         return jnp.where(line_mask, F_continuum, line_flux())'''
+    
     @jax.jit
     def calc_flux_at_nu(self, nu: float, delta_arr: jnp.ndarray, line_mask: bool, p_grid: jnp.ndarray, B_nu: float):
         # immediate continuum case (because there are no lines to calculate)
@@ -423,10 +426,11 @@ class Photosphere:
                                     lambda phi: self.I_emit(nu, p, phi, delta_arr, B_nu)
                                 )(phi), in_axes=(0,)
                             )(p_grid)
-            J_p = jnp.trapezoid(I_p_phi, phi, axis=1)
-            return jnp.trapezoid(p_grid * J_p, p_grid)
+            Ip_phi_int = jnp.trapezoid(I_p_phi, phi, axis=1)
+            return jnp.trapezoid(p_grid * Ip_phi_int, p_grid)
         return jnp.where(line_mask, F_cont, line_flux())
     
+    @jax.jit
     def calc_spectral_flux(self, nu_grid, line_masks, B_nu_grid, p_grid):
         delta_arr = nu_grid[:, None] / jnp.array(self.rest_frequencies)[None,:]
         #calc_one = lambda nu, delta, line_mask, B: self.calc_flux_at_nu(nu, delta, line_mask,  p_grid, B)
