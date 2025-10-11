@@ -172,18 +172,15 @@ class Photosphere:
         """
         if mode == 'dilute-LTE':
             T = self.continuum.temperature.value#self.T_phot_comoving#
-            # Lorentzian difference in velocities
-            #delta_v = ((v - self.v_phot)/c) / (1 - v*self.v_phot/c**2)
-            #delta_factor = 1/(1/jnp.sqrt(1 - delta_v**2) * (1+delta_v))
-            # doppler shifted radiation temperature for this velocity shell 'v'
-            #T *= delta_factor
             # the source function would be the diluted Planck function, with doppler shifted temperature
             return W(v, self.v_phot) * (2 * h * nu**3 / c**2) / (jnp.exp(h * nu / (k_B * T)) - 1)
         else:
             # explicitly calculate from level populations
             n_u = 10**jnp.interp(v / c, v_grid, jnp.log10(n_u_grid))
             n_l = 10**jnp.interp(v / c, v_grid, jnp.log10(n_l_grid))
-            return  (2 * h * nu**3 / c**2) / ((g_u * n_l) / (g_l * n_u) - 1)
+            denom = (g_u * n_l) / (g_l * n_u)
+            denom = jnp.maximum(denom, 1)
+            return  (2 * h * nu**3 / c**2) / (denom - 1)
 
     @jax.jit
     def S(self, nu, p, z, r, v, sob_esc_prob, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0, continuum, mode='level-pop'):
@@ -202,7 +199,7 @@ class Photosphere:
             # the level populations are given from the NLTE calculation
             return jnp.where(outside_photosphere | occulted_region,
                             1e-10,
-                            self.source_function(nu, v, z, r, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0, continuum)
+                            delta_factor**3 * self.source_function(nu, v, z, r, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0, continuum)
                             )
         else:
             return jnp.where(outside_photosphere | occulted_region,
@@ -242,7 +239,7 @@ class Photosphere:
         # from observer's line of sight to the center of the explosion, instead of inside to out); see eqn (22) of Jeffrey & Branch (1990)
         # to do the ordering, you have to know where the Sobolev resonance plane lies for each particular line;
         # and that's just 'z' in the impact geometry.
-        order = jnp.argsort(z_arr)[::-1]
+        order = jnp.argsort(z_arr)#[::-1]
         # a helper function, because the S function is a bit long
         S_i = lambda line, p, z, r, v, inside_polar_ejecta: self.S(nu, p, z, r, v,
                                                                     jnp.where(inside_polar_ejecta,
@@ -368,6 +365,63 @@ class Photosphere:
         # the full 2-panel plot.
         plt.savefig("polar_ejecta_3D_with_projection_{self.observer_angle:.2f}.png", dpi=300)
         plt.show()
+
+
+    def visualize_source_function(self, line_wavelength=1033.014e-7, PHI=0):
+        fig, axes = plt.subplots(1,2, figsize=(12,3.5), sharex=True, sharey=True)
+    
+        v_phot_circle = plt.Circle((0, 0), self.v_phot/c, ec='w',ls='--', fill=False, alpha=1)
+        v_max_circle = plt.Circle((0, 0), self.v_max/c, ec='w', ls=':', fill=False, alpha=1)
+
+        p_list = np.linspace(0, self.v_max*self.t_d, 1000)
+        z_list = np.linspace(-self.v_max*self.t_d, self.v_max*self.t_d, 1000)
+        Z, P = np.meshgrid(z_list, p_list)
+        R = calc_r(P, Z)
+        V = R/self.t_d
+        X = P*np.cos(PHI)
+        Y = P*np.sin(PHI)
+
+        IS_POLAR = self.is_polar(X,Y,Z,R)
+
+        TAU_GRID = np.zeros_like(R)
+        SOURCE_FUNC_GRID = np.zeros_like(R)
+        for line in self.line_list:
+            if not jnp.isclose(line.wavelength, jnp.float64(line_wavelength), rtol=1e-4):
+                continue
+            TAU_GRID += self.tau(line, P, Z, R, V, IS_POLAR)
+            nu = c/line_wavelength
+            continuum = (2 * h * nu**3 / c**2) / (jnp.exp(h * nu / (k_B * self.continuum.temperature.value)) - 1)
+            ESC_PROB = np.where(IS_POLAR, line.sob_esc_prob_polar(V), line.sob_esc_prob_eq(V))
+            SOURCE_FUNC_GRID += self.S(nu, P, Z, R, V, ESC_PROB,
+                                       line.g_upper, line.g_lower, line.n_upper,
+                                       line.n_lower, line.velocity_grid, line.nu_0, continuum)
+
+        img_tau = axes[0].imshow(TAU_GRID, extent=(-0.5, 0.5, 0, 0.5), #(z_min, zmax, p_min, p_max)
+                        cmap='gnuplot', origin='lower')
+        img_source_func = axes[1].imshow(SOURCE_FUNC_GRID, extent=(-0.5, 0.5, 0, 0.5), #(z_min, zmax, p_min, p_max)
+                        cmap='CMRmap', origin='lower')
+        # add respective colorbars
+        fig.colorbar(img_tau, ax=axes[0], fraction=0.023, pad=0.04) # makes the colorbar the same size as the plot
+        fig.colorbar(img_source_func, ax=axes[1], fraction=0.023, pad=0.04)
+        
+        # I have to define these circles again because matplotlib doesn't allow reusing artists
+        v_phot_circle2 = plt.Circle((0, 0), self.v_phot/c, ec='w',ls='--', fill=False, alpha=1)
+        v_max_circle2 = plt.Circle((0, 0), self.v_max/c, ec='w', ls=':', fill=False, alpha=1)
+        axes[0].add_artist(v_phot_circle)
+        axes[1].add_artist(v_phot_circle2)
+        axes[0].add_artist(v_max_circle)
+        axes[1].add_artist(v_max_circle2)
+
+        axes[0].set_title(r'Sobolev Optical Depth - $\tau$')
+        axes[1].set_title(r"$S_{\nu}(1-e^{-\tau})$")
+        for ax in axes:
+            ax.set_xlabel("z - Observer Distance [c]")
+        axes[0].set_ylabel("p - Impact Parameter [c]")
+        plt.tight_layout()
+        plt.suptitle(f"Epoch: $t= {(self.t_d * u.s).to('day').value:.2f}$ days")
+        plt.savefig("visualize_source_function.png", dpi=300)
+        plt.show()
+        
 
 
     def visualize_polar_region(self):
