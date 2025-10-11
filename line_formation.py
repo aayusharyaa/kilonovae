@@ -239,7 +239,7 @@ class Photosphere:
         # from observer's line of sight to the center of the explosion, instead of inside to out); see eqn (22) of Jeffrey & Branch (1990)
         # to do the ordering, you have to know where the Sobolev resonance plane lies for each particular line;
         # and that's just 'z' in the impact geometry.
-        order = jnp.argsort(z_arr)#[::-1]
+        order = jnp.argsort(z_arr)[::-1]
         # a helper function, because the S function is a bit long
         S_i = lambda line, p, z, r, v, inside_polar_ejecta: self.S(nu, p, z, r, v,
                                                                     jnp.where(inside_polar_ejecta,
