@@ -1,6 +1,10 @@
 # kilonovae
 Radiative transfer/spectrum caclulation of lines in the kilonovae.
 
+The code presented here has been used in the following publications:
+
+* Arya et al. (2026) "Strontium and helium in the kilonova AT2017gfo: Origin of the 1µm feature via NLTE calculations". [arXiv:2604.05812](https://arxiv.org/abs/2604.05812/)
+
 ## Atomic Data
 
 ### Collision Rates
@@ -12,7 +16,3 @@ Sr III $\to$ II and IV $\to$ III cross-sections received from Connor Ballance (p
 
 ## Spectra 
 The spectral series used in the work are accessible at [this GitHub page](https://github.com/Sneppen/Kilonova-analysis)
-
-## Publications
-
-TODO

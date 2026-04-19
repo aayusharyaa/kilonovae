@@ -1,10 +1,14 @@
-
-python>=3.11
-jax==0.5.0 # for some reason, jax-metal with jax 0.5.1 is broken
-jax-metal
+dynesty
+corner
+latex
+jax
 pathos # multiprocessing CPU cores
 roman # just for handling roman numerals in ionization stage names
+emcee
+h5py
 astropy
+synphot
+lxml # because atomic data sometimes...
 scipy
 lmfit
 numpy

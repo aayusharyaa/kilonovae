@@ -2,22 +2,35 @@ import numpy as np
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import astropy.units as u
+import matplotlib.gridspec as gridspec
 
+from util import atomic_utils
 from matplotlib.collections import PatchCollection
 from matplotlib.patches import Circle
-
-from SrII_modelling import get_LTE_pops, compute_LTE_ionizations#, SrII_states
-from NLTE.NLTE_model import get_density_profile
-
+from util.atomic_utils import get_LTE_pops, compute_LTE_ionizations
 from scipy.integrate import quad
+from astropy.modeling.powerlaws import SmoothlyBrokenPowerLaw1D
+
+
+# a helper function to pretty display floats like 1.4e3 as "1.4 \times 10^4"
+scientific_notation = lambda num: r"{:.2f} \times 10^{}".format(num / 10**int(np.log10(num)), int(np.log10(num)))
+
 
 M_ejecta = 0.04
 atomic_mass = 88
 
-n_e = lambda line_velocity, t_d, p=5, ve=0.284: (1.5e8*t_d**-3) * (line_velocity/ve)**-p
-n_He = lambda line_velocity, t_d, mass_fraction=0.05: get_density_profile(M_ejecta, 4, mass_fraction)(line_velocity, t_d)
-n_Sr = lambda line_velocity, t_d, mass_fraction: get_density_profile(M_ejecta, atomic_mass, mass_fraction)(line_velocity, t_d)
-get_column_density = lambda mass_fraction, vphot, vmax, t_d: quad(n_Sr, vphot, vmax, args=(t_d, mass_fraction))[0]
+broken_p_law = lambda a1, a2, amplitude=1e7, v_break=0.2, delta=0.01: SmoothlyBrokenPowerLaw1D(amplitude=amplitude,
+                                  x_break = v_break,
+                                  alpha_1= a1,
+                                  alpha_2 = a2,
+                                  delta=delta
+                                 )
+
+#my_n_e_profile = lambda line_velocity, t_d: broken_p_law(3,10, v_break=0.23, amplitude=5e6)(line_velocity) / t_d**3
+#n_e = lambda line_velocity, t_d, p=5, ve=0.284: (1.5e8*t_d**-3) * (line_velocity/ve)**-p
+#n_He = lambda line_velocity, t_d, mass_fraction=0.05: get_density_profile(M_ejecta, 4, mass_fraction)(line_velocity, t_d)
+#n_Sr = lambda line_velocity, t_d, mass_fraction: get_density_profile(M_ejecta, atomic_mass, mass_fraction)(line_velocity, t_d)
+#get_column_density = lambda mass_fraction, vphot, vmax, t_d: quad(n_Sr, vphot, vmax, args=(t_d, mass_fraction))[0]
 
 
 '''def plot_velocity_shells(env):
@@ -88,7 +101,23 @@ get_column_density = lambda mass_fraction, vphot, vmax, t_d: quad(n_Sr, vphot, v
 
 
 
-def compare_ionization_profile(v_shells, shell_occupancies, T, epoch):
+def f_T(beta):
+    """
+    from Gilad Sadeh's paper
+    An empirical fit for converting observed radiation temperature into rest
+    frame emitted blackbody temperature.
+    """
+    return 1.01 + 0.35*beta + 3.32 * beta**2 - 6.64 * beta**3 + 6.56 * beta**4
+
+
+def T_phot_from_T_fit(T_fit, beta_ph):
+    return T_fit/f_T(beta_ph)
+
+#print(T_phot_from_T_fit(7000, 0.35))
+#print(T_phot_from_T_fit(6400, 0.295))
+
+
+def compare_ionization_profile(v_shells, states, env, shell_occupancies, T, epoch, partition_funcs):
     """
     Compare the ionization profile you get from nLTE vs LTE
     """
@@ -98,18 +127,23 @@ def compare_ionization_profile(v_shells, shell_occupancies, T, epoch):
     shell_occupancies = np.array(shell_occupancies)
     lte_ion_fractions = []
     # difference between velocity of the particular shell, and the v_phot
-    delta_v = lambda v: v - v_shells[0]
+    delta_v = lambda v: v - env.photosphere_velocity
     T_phot = lambda T, v: T/(1/np.sqrt(1 - delta_v(v)**2) * (1+delta_v(v)))
-    for v in v_shells:
-        lte_ion_fractions.append(compute_LTE_ionizations(n_e(v, epoch, p=5, ve=0.284),
-                                 T_phot(T, v), sr_ion_energies, ion_states))
+    for v in v_shells: 
+        n_e = env.f_e * env.density_profile(v) * epoch**-3 # electron density in shell with velocity 'v'
+        lte_ion_fractions.append(compute_LTE_ionizations(n_e, T_phot(T, v),
+                                        sr_ion_energies, ion_states, partition_funcs))
     lte_ion_fractions = np.array(lte_ion_fractions)
 
-    srii_fracs = shell_occupancies[:, :len(SrII_states.names)].sum(axis=1)\
+    srii_fracs = shell_occupancies[:, :len(states.names)].sum(axis=1)\
                         .reshape((len(v_shells), 1))
     
-    nlte_fractions = np.append(srii_fracs, shell_occupancies[:,len(SrII_states.names):], axis=1)
-    swap_nlte_fracs = nlte_fractions
+    v_phot_index = np.argmin(np.abs(v_shells - env.photosphere_velocity))
+    electron_density_vphot = env.f_e * env.density_profile(v_shells[v_phot_index]) * epoch**-3
+    print("Fraction of Sr II at the photosphere", srii_fracs[v_phot_index][0])
+    print("Electron density at photosphere", electron_density_vphot)
+    nlte_fractions = np.append(srii_fracs, shell_occupancies[:,len(states.names):], axis=1)
+    swap_nlte_fracs = nlte_fractions.copy()
     swap_nlte_fracs[:,1] = nlte_fractions[:,0]
     swap_nlte_fracs[:,0] = nlte_fractions[:,1]
     # how much charge does Sr I, Sr II, etc. each contribute to the charge state of the ejecta?
@@ -117,25 +151,37 @@ def compare_ionization_profile(v_shells, shell_occupancies, T, epoch):
     mean_charge_lte = np.dot(lte_ion_fractions, ion_charges)
     mean_charge_nlte = np.dot(swap_nlte_fracs, ion_charges)
 
-    f, a = plt.subplots(1,3, figsize=(10,5))
-    colors = mpl.colormaps['viridis'](np.linspace(0, 1., len(ion_states)))
-    for i, ion in enumerate(ion_states):
-        a[0].plot(v_shells, lte_ion_fractions[:,i], ls='--', c=colors[i], label=ion + ' LTE')
-        a[1].plot(v_shells, swap_nlte_fracs [:,i], ls='-', label=ion, c=colors[i])
-        a[0].set_ylabel("Fraction")
+    #f, a = plt.subplots(1,3, figsize=(10,5))
+    fig = plt.figure(figsize=(12,5))
+    gs  = gridspec.GridSpec(1, 2, width_ratios=[1,1], wspace=0.25)
 
+    # 2) Create axes in cols 0,1 and 3
+    ax0 = fig.add_subplot(gs[0])
+    ax1 = fig.add_subplot(gs[1], sharex=ax0, sharey=ax0)   # share y-axis, no space
+    #ax2 = fig.add_subplot(gs[3]) 
+
+    colors = mpl.colormaps['plasma_r'](np.linspace(0, 1., len(ion_states)))
+    for i, ion in enumerate(ion_states):
+        ax0.plot(v_shells, lte_ion_fractions[:,i], ls='--', c=colors[i], lw=3,alpha=0.6, label=ion + ' LTE')
+        ax1.plot(v_shells, swap_nlte_fracs [:,i], ls='-', label=ion, lw=3,alpha=0.6, c=colors[i])
+        ax0.set_ylabel("Fraction")
     #print(f"For t={epoch}")
-    a[0].set_title("LTE")
-    a[1].set_title("nLTE")
-    a[-1].plot(v_shells, mean_charge_lte, ls='--', label='LTE')
-    a[-1].plot(v_shells, mean_charge_nlte, ls='-', label='NLTE')
-    a[-1].set_ylabel("Mean Charge State")
-    for ax in a:
+    ax0.set_title("LTE")
+    ax1.set_title("NLTE")
+    #ax1.set_yticks([])
+    #ax2.plot(v_shells, mean_charge_lte, c='forestgreen', alpha=0.5, ls='--', lw=3, label='LTE')
+    #ax2.plot(v_shells, mean_charge_nlte, ls='-', c='mediumpurple', alpha=0.6, lw=3, label='NLTE')
+    #ax2.set_ylabel("Mean Charge State")
+    for ax in [ax0, ax1]:
         ax.legend(loc='upper right')
+        ax.set_xlabel("velocity [c]")
+        ax.set_xlim(left=env.photosphere_velocity, right=env.maximum_velocity)
+        #ax.set_aspect('equal')
     #for i,j in np.ndindex((2,3)):
     #    a[i,j].set_xlabel("$v$ $[c]$")
-    plt.suptitle(f"$t={epoch}$ days, " + r'\quad $\rho\propto (v/0.2)^{-5}$' + r'\quad $n_e=3\times 10^8(t/t_d)^{-3}(v/0.2)^{-5}$')
+    plt.suptitle(f"$t={epoch}$ days;\quad" + "$n_e(v_{phot})=" + scientific_notation(electron_density_vphot) + '$ cm$^{-3}$')#, " + r'\quad $\rho\propto (v/0.2)^{-5}$' + r'\quad $n_e=3\times 10^8(t/t_d)^{-3}(v/0.2)^{-5}$')
     plt.tight_layout()
+    plt.savefig(f"LTE_vs_nLTE_ion_fraction_epoch{epoch}.png")
     plt.show()
 
 
@@ -189,11 +235,20 @@ def plot_mean_ionization(v_shells, shell_occupancies, epoch):
     axis.set_title(r"$n_e=1.5 \times 10^8$ cm$^{-3}$ at $t=1$ day; $M_{ej}=0.04$M$_{\odot}$, $\mu=100$amu")
     plt.show()
 
-def plot_velocity_shells(time_epochs, v_phots, v_maxes, mass_fractions):
-    v_range = np.linspace(0.1, 0.9, 50)
-
+def plot_velocity_shells(time_epochs, v_phots, v_maxes, radial_profile, mass_fractions,
+                          mean_mass=140, atomic_mass=88):
+    """
+        radial_profile: profile describing the number density of atoms.
+        f_e: number of free electrons per atom
+        mean_mass: <A> of the r-process material. 
+        atomic_mass: of the atom we're interested in.
+    """
+    v_range = np.linspace(0.1, 0.5, 50)
+    f_e = lambda v, v_phot: 2 + (v - v_phot)/(0.5 - 0.1)
+    n_e = lambda v, v_phot, t_d: radial_profile(v) * t_d**-3
+    n_Sr = lambda v, t_d, X_Sr: (mean_mass/atomic_mass) * 0.02*radial_profile(v) * t_d**-3
     # Get min/max across all epochs for consistent colorbar scaling
-    all_log_ne = [np.log10(n_e(v_range, t_d)) for t_d in time_epochs]
+    all_log_ne = [np.log10(n_e(v_range, v_phot, t_d)) for (v_phot, t_d) in zip(v_phots, time_epochs)]
     all_log_nSr = [np.log10(n_Sr(v_range, t_d, mass_fraction)) for (t_d, mass_fraction) in zip(time_epochs, mass_fractions)]
 
     vmin_ne, vmax_ne = np.min(all_log_ne), np.max(all_log_ne)
@@ -202,45 +257,54 @@ def plot_velocity_shells(time_epochs, v_phots, v_maxes, mass_fractions):
     for t_d, v_phot, v_max, mass_fraction in zip(time_epochs, v_phots, v_maxes, mass_fractions):
         fig, ax = plt.subplots(figsize=(6, 6))
 
-        log_ne = np.log10(n_e(v_range, t_d))
+        log_ne = np.log10(n_e(v_range, v_phot, t_d))
         log_nSr = np.log10(n_Sr(v_range, t_d, mass_fraction))
 
+        print(log_ne)
         # for a colorbar find a normalized scale; although maybe one doesn't have to do it this way
-        norm_ne = (log_ne - vmin_ne) / (vmax_ne - vmin_ne)
-        norm_nSr = (log_nSr - vmin_nSr) / (vmax_nSr - vmin_nSr)
+        norm_ne = (log_ne - vmin_ne) / (vmax_ne - vmin_ne)#norm_ne = (log_ne - np.min(log_ne))/(np.max(log_ne) - np.min(log_ne))#(log_ne - vmin_ne) / (vmax_ne - vmin_ne)
+        norm_nSr = (log_nSr - vmin_nSr) / (vmax_nSr - vmin_nSr)#norm_nSr = (log_nSr - np.min(log_nSr))/(np.max(log_nSr) - np.min(log_nSr))#(log_nSr - vmin_nSr) / (vmax_nSr - vmin_nSr)
 
-        color_map = 'magma_r'
+        color_map = 'RdYlBu_r'#'plasma_r' # 
         colors = mpl.colormaps[color_map](norm_ne[::-1])
-        alphas = norm_nSr[::-1]
+        print("Before:")
+        print(colors[:5])
+        colors[:, -1] = norm_nSr[::-1]**3
+        print("after:")
+        print(colors[:5])
 
         # Draw shells
         patches = [Circle((0, 0), radius=v) for v in reversed(v_range)]
-        collection = PatchCollection(patches, facecolor=colors, edgecolor=None, alpha=alphas)
+        collection = PatchCollection(patches,
+                                    facecolor=colors,
+                                    edgecolor=None)
         ax.add_collection(collection)
 
-        # draw ejecta extend (velocity boundaries)
+        # draw ejecta extent (velocity boundaries)
         ax.add_patch(Circle((0, 0), radius=v_phot, edgecolor='k', fill=False, ls='--'))
-        ax.add_patch(Circle((0,0), radius=v_max, ls=':', edgecolor='k', alpha=0.4, lw=0.75, fill=False))
+        #ax.add_patch(Circle((0,0), radius=v_max, ls=':', edgecolor='k', alpha=0.4, lw=0.75, fill=False))
         # fixed aspect ratio 
-        ax.set_xlim(-0.8, 0.8)
-        ax.set_ylim(-0.8, 0.8)
+        ax.set_xlim(-0.5, 0.5)
+        ax.set_ylim(-0.5, 0.5)
+        ax.set_xlabel("x [c]")
+        ax.set_ylabel("y [c]")
         ax.set_aspect('equal')
 
-        ax.text(0, v_phot + 0.05, ha='center', s=f'$v_{{phot}}={v_phot:.2f}c$')
-        ax.text(-0.63, 0.61, s=f'$t={t_d}$ days')
-
+        ax.text(0, v_phot - 0.1, ha='center', s=f'$v_{{phot}}={v_phot:.2f}c$')
+        #ax.text(-0.63, 0.61, s=f'$t={t_d}$ days')
+        ax.text(-0.45, 0.40, s=f'$t={t_d}$ days')
         # color by electron density
         sm_ne = mpl.cm.ScalarMappable(cmap=color_map, norm=mpl.colors.Normalize(vmin=vmin_ne, vmax=vmax_ne))
         sm_ne.set_array([])
         cbar_ne = fig.colorbar(sm_ne, ax=ax, fraction=0.05, pad=0.02, extend='min')
         cbar_ne.set_label(r'$\log_{10}n_e$ [cm$^{-3}$]')
-        cbar_ne.set_ticks(np.linspace(vmin_ne, vmax_ne, 4))
-        cbar_ne.set_ticklabels([f'$10^{{{int(tick)}}}$' for tick in np.linspace(vmin_ne, vmax_ne, 4)])
+        #cbar_ne.set_ticks(np.linspace(np.min(log_ne), np.max(log_ne), 4))
+        #cbar_ne.set_ticklabels([f'$10^{{{int(tick)}}}$' for tick in np.linspace(np.min(log_ne), np.max(log_ne), 4)])
 
         # draw a black line to mark what the n_e at v_phot is
-        log_ne_phot = np.log10(n_e(v_phot, t_d))
-        normed_phot = (log_ne_phot - vmin_ne) / (vmax_ne - vmin_ne)
-        cbar_ne.ax.hlines(normed_phot * cbar_ne.ax.get_ylim()[1], xmin=0, xmax=1, color='k', linestyle='--', linewidth=1)
+        #log_ne_phot = np.log10(n_e(v_phot, t_d))
+        #normed_phot = (log_ne_phot - vmin_ne) / (vmax_ne - vmin_ne)
+        #cbar_ne.ax.hlines(normed_phot * cbar_ne.ax.get_ylim()[1], xmin=0, xmax=1, color='k', linestyle='--', linewidth=1)
 
         # transparency colorbar for number density
         single_color = mpl.colormaps[color_map](0.6)
@@ -253,13 +317,13 @@ def plot_velocity_shells(time_epochs, v_phots, v_maxes, mass_fractions):
         sm_alpha.set_array([])
         cbar_alpha = fig.colorbar(sm_alpha, ax=ax, orientation='horizontal', fraction=0.05, pad=0.12, extend='max')
         cbar_alpha.set_label(r'$\log_{10}n_{Sr}$ [cm$^{-3}$]`')
-        cbar_alpha.set_ticks(np.linspace(vmin_nSr, vmax_nSr, 4))
-        cbar_alpha.set_ticklabels([f'$10^{{{int(tick)}}}$' for tick in np.linspace(vmin_nSr, vmax_nSr, 4)])
+        #cbar_alpha.set_ticks(np.linspace(np.min(log_nSr), np.max(log_nSr), 4))
+        #cbar_alpha.set_ticklabels([f'$10^{{{int(tick)}}}$' for tick in np.linspace(np.min(log_nSr), np.max(log_nSr), 4)])
 
         # Mark number density at photosphere in transparency colorbar
-        log_nSr_phot = np.log10(n_Sr(v_phot, t_d, mass_fraction))
-        normed_nSr_phot = (log_nSr_phot - vmin_nSr) / (vmax_nSr - vmin_nSr)
-        cbar_alpha.ax.vlines(normed_nSr_phot * cbar_alpha.ax.get_xlim()[1], ymin=0, ymax=1, color='k', linestyle='--', linewidth=1)
+        #log_nSr_phot = np.log10(n_Sr(v_phot, t_d, mass_fraction))
+        #normed_nSr_phot = (log_nSr_phot - vmin_nSr) / (vmax_nSr - vmin_nSr)
+        #cbar_alpha.ax.vlines(normed_nSr_phot * cbar_alpha.ax.get_xlim()[1], ymin=0, ymax=1, color='k', linestyle='--', linewidth=1)
 
         plt.savefig(f"velocity_shells_t{t_d:.2f}d.png", dpi=300, bbox_inches='tight')
         plt.show()
@@ -291,7 +355,7 @@ def display_time_solution(t, level_occupancies, tau_all_timesteps, states, envir
     #axes[1].axhline(y=1, xmin=0, xmax=1, c='k', ls='-')
     axes[1].set_ylabel('Level Occupancy')
     
-    scientific_notation = lambda num: r"{:.2f} \times 10^{}".format(num / 10**int(np.log10(num)), int(np.log10(num)))
+    
     axes[1].text(x=5e-11, y=0.5, s=f'$T_e={environment.T_electrons:.0f}$K')
     axes[2].text(x=5e-11, y=0.4, va='top', s='$n_e=' + scientific_notation(environment.n_e) +'$ [cm$^{-3}]$')
     # NOTE: the pop_to_tau method alone doesn't take escape probability into account; maybe adjust

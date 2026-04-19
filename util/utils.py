@@ -1,6 +1,7 @@
 import astropy.constants as const
 import astropy.units as u
 import matplotlib.pyplot as plt
+import matplotlib as mpl
 import numpy as np
 import pandas as pd
 from astropy.constants import c, h, k_B
@@ -24,7 +25,8 @@ def planck_function(wavelength_grid, T, amplitude, z=0.):
     B = BlackBody(temperature = T, scale=amplitude*u.Unit("1e20 * erg/(s sr cm2 AA)"))
     wav = wavelength_grid*(1+z)
     wav = np.maximum(wav.value, 1E-10)*u.AA # just to prevent negative values in case a fitter tries to use them
-    return np.pi * B(wav) * u.sr# * 4*np.pi*u.sr
+    return B(wav) * u.sr# * 4*np.pi*u.sr
+
 
 def fit_blackbody(wavelength, flux, masked_regions, z=0., requested_T=None):
     """
@@ -42,7 +44,7 @@ def fit_blackbody(wavelength, flux, masked_regions, z=0., requested_T=None):
     flux = flux[nan_mask] # keep y-axis values > O(1) for numerical reasons
     wavelength = wavelength[nan_mask]
 
-    print("typical values of flux", np.max(flux))
+    #print("typical values of flux", np.max(flux))
     # make initial guess of temperature
     peak_wavelength = wavelength[np.argmax(flux)]
     if not isinstance(peak_wavelength, u.Quantity):
@@ -50,7 +52,7 @@ def fit_blackbody(wavelength, flux, masked_regions, z=0., requested_T=None):
     T_guess = wiens_law_temperature(peak_wavelength)
 
     amp_guess = np.max(flux)/planck_function(peak_wavelength, T_guess.value, 1).value
-    print("Wien temperature guess was", T_guess)
+    #print("Wien temperature guess was", T_guess)
     pars = blackbody_model.make_params(z=z,
                 T=dict(value=T_guess.value, min=2000., max=15_000.),
                 amplitude=dict(value=amp_guess, min=amp_guess*1E-3, max=amp_guess*1E3))
@@ -73,14 +75,29 @@ def calc_luminosity_distance(amplitude: float, v_phot: u.Quantity, t_d: u.Quanti
     Takes the fit from `fit_blackbody()` and given a time since explosion,
     calculates the 
     """
+    def f_beta(beta):
+        """
+        The relativistic + time-delay correction factor.
+        Digitized from Fig 7. of Sneppen et al (2023) "Measuring the Hubble constant with kilonovae using the expanding photosphere method"
+        
+        NOTE: I think this definition of f(beta) absorbs a factor of pi here, in case there's any confusion
+        with a missing pi somewhere.
+        """
+        # I fitted a 5th degree polynomial to it, for convenience
+        coeffs = [1.650690023673882, -7.248851637773468, 10.78793291127632, -6.258524229176332, -2.06397990936986, 3.1402193456106433]
+        f_beta = 0.
+        for i, coeff in enumerate(coeffs):
+            f_beta += coeff * beta**(5-i)
+        return f_beta
     R_ph = v_phot * t_d
-    D_L = R_ph/np.sqrt(amplitude * 1e-20)
+    D_L = np.sqrt(R_ph**2 *  f_beta(v_phot/c)/(amplitude * 1e-20))
     return D_L.to("Mpc")
 
-scientific_notation = lambda num: r"{:.2f} \times 10^{}".format(num / 10**int(np.log10(num)), int(np.log10(num)))
+# a way to pretty print numbers like 1.6e9 as "1.60 \times 10^6" in scientific notation
+scientific_notation = lambda num: rf"{num / 10**int(np.log10(num)):.2f} \times 10^{{{int(np.log10(num))}}}"
 
 def display_rate_timescale(rate_matrix, states, process_name, environment, mode='collapse_srI'):
-    all_state_names = states.all_names
+    all_state_names = states.all_names.copy()
     if mode == 'collapse_srII':
         num_ion_states = len(states.all_names) - len(states.names) + 1
         t_matrix = np.zeros((num_ion_states, num_ion_states))
@@ -92,11 +109,31 @@ def display_rate_timescale(rate_matrix, states, process_name, environment, mode=
         fig, ax = plt.subplots(figsize=(6,6))
         mat = ax.matshow(t_matrix, cmap='plasma_r')
         plt.show()
-    else: 
-        t_matrix = np.where(rate_matrix==0., np.nan, rate_matrix)#np.reciprocal(rate_matrix)
-        print(np.reciprocal(rate_matrix).tolist())
+    else:
+        t_matrix = np.reciprocal(rate_matrix) #rate_matrix[:len(states.names), :len(states.names)]#
+        print(f"Epoch: {environment.t_d},Electron temperature: {environment.T_electrons}, n_e:{environment.n_e:.1e}")
+        for i,j in np.ndindex(t_matrix.shape):
+            if not np.isfinite(t_matrix[i,j]):
+                continue
+            print(f"The timescale for {all_state_names[j]} -> {all_state_names[i]} is {t_matrix[i,j]}s")
+        all_state_names[:len(states.names)] = states.tex_names
+        #t_matrix = np.where(rate_matrix==0., np.nan, rate_matrix)
+        #print(np.reciprocal(rate_matrix).tolist())
         fig, ax = plt.subplots(figsize=(6,6))
-        mat = ax.matshow(t_matrix, cmap='plasma_r')
+        mat = ax.matshow(t_matrix, cmap='RdYlBu_r')
+        # text color in the matrix should be contrasting to the filled color
+        text_color = mpl.colormaps['Greys']
+        
+        # return 1 if x>0.5, 0 if x<0.5
+        binary_choice = lambda x: np.where(x>0.3*np.max(t_matrix[np.isfinite(t_matrix)]), 1., 0.)
+        '''for (i,j), num in np.ndenumerate(t_matrix):
+            if not np.isfinite(num): continue
+            if num < 1e-2:
+                num_representation = f'{num:.2E}'
+            else:
+                num_representation = f'{num:.2f}'
+            ax.text(j, i, s=num_representation, c=text_color(binary_choice(num)),
+                         ha='center', va='center')'''
         ax.set_xticks(np.arange(t_matrix.shape[0]), all_state_names, rotation='vertical')
         ax.set_yticks(np.arange(t_matrix.shape[0]), all_state_names)
 
@@ -106,12 +143,65 @@ def display_rate_timescale(rate_matrix, states, process_name, environment, mode=
 
         ax.set_xlabel(f"$t_d={environment.t_d}$ days, $n_e={scientific_notation(environment.n_e)}$" +" cm$^{-3}$")
         plt.colorbar(mat, ax=ax, label=r'$\tau$ [s]')
-        plt.title(f"{process_name} Rate")
+        plt.title(f"{process_name} Timescale")
 
         plt.tight_layout()
-
-        plt.savefig(f"t_{process_name.lower()}.png")
+        plt.show()
+        #plt.savefig(f"t_{process_name.lower()}_t_{environment.t_d}.png")
     #plt.show()
+
+
+def display_rate_ratio(rate_matrix, states, process_name, environment, bound_states_only=True):
+    """
+    A similar method to display_rate_timescale, but one for rate ratios, with slightly different aesthetics.
+    I wanted to keep the original one as is
+    """
+    if bound_states_only:
+        matrix_subset = rate_matrix[:len(states.names), :len(states.names)]
+        all_state_names = states.names.copy()
+    else:
+        matrix_subset = rate_matrix
+        all_state_names = states.all_names.copy()
+    print(f"Epoch: {environment.t_d},Electron temperature: {environment.T_electrons}, n_e:{environment.n_e:.1e}")
+
+    matrix_subset = np.log10(matrix_subset)
+    for i,j in np.ndindex(matrix_subset.shape):
+            if not np.isfinite(matrix_subset[i,j]):
+                continue
+            print(f"The timescale for {all_state_names[j]} -> {all_state_names[i]} is {matrix_subset[i,j]}s")
+    #all_state_names[:len(states.names)] = states.tex_names
+    texify_he_name = lambda name: name[0] + f'$^{name[1]}$' + name[2]
+    all_state_names[:len(states.names)] = [texify_he_name(name) for name in states.names]
+    fig, ax = plt.subplots(figsize=(6,6))
+    mat = ax.matshow(matrix_subset, cmap='RdYlBu_r')
+    # text color in the matrix should be contrasting to the filled color
+    text_color = mpl.colormaps['Greys']
+    
+    # return 1 if x>0.5, 0 if x<0.5
+    binary_choice = lambda x: np.where(x>0.3*np.max(matrix_subset[np.isfinite(matrix_subset)]), 1., 0.)
+    for (i,j), num in np.ndenumerate(matrix_subset):
+        if not np.isfinite(num): continue
+        if num < 1e-1:
+            num_representation = f'{num:.1E}'
+        else:
+            num_representation = f'{num:.1f}'
+        ax.text(j, i, s=num_representation, c=text_color(binary_choice(num)), fontsize=9,
+                    ha='center', va='center')
+    ax.set_xticks(np.arange(matrix_subset.shape[0]), all_state_names, rotation='vertical')
+    ax.set_yticks(np.arange(matrix_subset.shape[0]), all_state_names)
+
+    ax.set_xticks(np.arange(-0.5, matrix_subset.shape[0], 1), minor=True)
+    ax.set_yticks(np.arange(-0.5, matrix_subset.shape[0], 1), minor=True)
+    ax.grid(which='minor', color='k', linestyle='-', linewidth=0.5)
+
+    ax.set_xlabel(f"$t_d={environment.t_d}$ days, $n_e={scientific_notation(environment.n_e)}$" +" cm$^{-3}$")
+    plt.colorbar(mat, ax=ax, label='log ratio')
+    plt.title(f"Log {process_name}")
+
+    plt.tight_layout()
+    #plt.savefig(f"helium_{process_name}_epoch{environment.t_d:.2f}.pdf")
+    plt.show()
+
 
 telluric_cutouts = np.array([
 		[3000, 4000], # that's an absorption region

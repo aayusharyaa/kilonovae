@@ -1,19 +1,39 @@
-from scipy.interpolate import interp1d
+"""
+
+Authors: Rasmus Damgaard, Aayush Arya
+(mistakes are from Aayush)
+
+"""
+
+import io
+import re
+import time
+import warnings
+from dataclasses import dataclass, field
+from functools import lru_cache, partial
+from typing import Sequence
+
+import astropy.constants as consts
+import astropy.units as u
+import matplotlib.pyplot as plt
+import NLTE.collision_rates
 import numpy as np
 import pandas
-import astropy.units as u
-import astropy.constants as consts
 from astropy.modeling.physical_models import BlackBody
 from astropy.modeling.powerlaws import SmoothlyBrokenPowerLaw1D
-from dataclasses import dataclass, field
 from scipy.integrate import quad, solve_ivp
-from functools import lru_cache, partial
-import NLTE.collision_rates
-import io 
-import re
-import warnings
-import matplotlib.pyplot as plt
-import time
+from scipy.interpolate import interp1d
+
+warnings.filterwarnings(
+    "ignore",
+    message="invalid value encountered in divide",
+    category=RuntimeWarning,
+)
+warnings.filterwarnings(
+    "ignore",
+    message="invalid value encountered in multiply",
+    category=RuntimeWarning,
+)
 
 #################### Hyperparameters: Included atomic levels and physical parameters ####################
 
@@ -85,9 +105,71 @@ class States:
         selected_states = states[filter(states)]
         return States(list(selected_states.index.values), selected_states["g"].values, selected_states["Level (eV)"].values * u.eV)
 
-# Radial density profile of the ejecta, solving the normalisation constant for a given ejecta mass
+@dataclass
+class MultiBrokenPowerLawProfile:
+    exponents: Sequence[float] # magnitudes of the power law slopes; length N
+    v_breaks: Sequence[float] # positions of the break(s); length N-1
+    deltas: Sequence[float] # softness(es) of the break(s); length N-1
+    amplitude: float = 1e7  # for normalization to a specific ejecta mass
+    def __post_init__(self):
+        self.exponents = np.asarray(self.exponents, dtype=float)
+        self.v_breaks = np.asarray(self.v_breaks, dtype=float)
+        self.deltas = np.asarray(self.deltas, dtype=float)
+        self.v_ref = float(self.v_breaks[0])
 
-rho = lambda v,t, rho0, p=5, v_0=0.2, t_0=1 : rho0 * (v/v_0)**-p * (t/t_0)**-3
+        N = len(self.exponents)
+        if len(self.v_breaks) != N - 1:
+            raise ValueError("Need N-1 v_breaks for N alphas")
+        if len(self.deltas) != N - 1:
+            raise ValueError("Need N-1 deltas for N alphas")
+        if np.any(self.v_breaks <= 0):
+            raise ValueError("v_breaks must be positive")
+        if np.any(self.deltas <= 0):
+            raise ValueError("deltas must be positive")
+        if not np.all(np.diff(self.v_breaks) > 0):
+            raise ValueError("v_breaks must be strictly increasing")
+
+    def __call__(self, v):
+        """
+        Evaluate rho(v). Accepts scalar or array-like v (must be positive).
+        """
+        v_arr = np.asarray(v, dtype=float)
+        if np.any(v_arr <= 0):
+            raise ValueError("v must be positive")
+
+        value = self.amplitude * (v_arr / self.v_ref) ** (-self.exponents[0])
+        for i in range(len(self.v_breaks)):
+            vb = self.v_breaks[i]
+            Delta = self.deltas[i]
+            dalpha = self.exponents[i+1] - self.exponents[i]
+            value *= (1.0 + (v_arr / vb) ** (1.0 / Delta)) ** (-dalpha * Delta)
+        return value
+
+def W_rel(v, v_phot):
+    """
+    Geometric dilution while taking into account specific intensity Doppler transformation
+     and relativistic angle aberrations. See Arya et al (2026) Appendix A for a derivation.
+    """
+    # Lorentzian difference of v_phot and v, in units of c
+    beta = (v_phot - v)/(1 - v_phot*v)
+    # Lorentz factor
+    gamma = 1/np.sqrt(1 - beta**2)
+    # cutoff angle cosine up to which rays will be seen
+    mu_c = np.sqrt(1 - (v_phot/v)**2)
+    # corrected for angle aberrations
+    mu_c_prime = (mu_c - beta)/(1 - mu_c*beta)
+    return 0.5*gamma*(1 - mu_c_prime)*(1 + (beta/2)*(1 + mu_c_prime))
+
+'''@lru_cache
+def get_density_profile(M_ej, atomic_mass, mass_fraction):
+    M_ej = M_ej * u.M_sun
+    atomic_mass = atomic_mass * u.u
+    # we calculate the density profile at t=1 day, and normalize it to 0.04 solar mass
+    rho_0 =  M_ej / (quad(dMdv, 0.1, 0.5, args=1)[0] * u.g/u.cm**3)
+    number_density_0 = (rho_0 * mass_fraction / atomic_mass).cgs.value
+    return lambda v, t: rho(v, t, number_density_0)
+'''
+#rho = lambda v,t, rho0, p=5, v_0=0.2, t_0=1 : rho0 * (v/v_0)**-p * (t/t_0)**-3
 # M = int dM/dV*dV/dr*dr/dv wrt dv
 # r = 1 day * v
 # M = int rho(v)*dV/dr*dr/dv wrt dv
@@ -101,33 +183,6 @@ def dMdv(v, t):
     dM_dV = rho(v, t, 1*u.g/u.cm**3, v_0=0.2*consts.c, t_0=1*u.day)
     return (dM_dV.cgs * dV_dr.cgs * dr_dv.cgs * consts.c).cgs.value
 
-@lru_cache
-def get_density_profile(M_ej, atomic_mass, mass_fraction):
-    M_ej = M_ej * u.M_sun
-    atomic_mass = atomic_mass * u.u
-    # we calculate the density profile at t=1 day, and normalize it to 0.04 solar mass
-    rho_0 =  M_ej / (quad(dMdv, 0.1, 0.5, args=1)[0] * u.g/u.cm**3)
-    number_density_0 = (rho_0 * mass_fraction / atomic_mass).cgs.value
-    return lambda v, t: rho(v, t, number_density_0)
-
-@dataclass
-class BrokenPowerLawProfile:
-    exponents: list[float]
-    v_break_position: float = 0.2 #position of the break, in units of 'c'
-    amplitude: float = 1e7
-    delta: float = 0.01
-    profile: SmoothlyBrokenPowerLaw1D = None
-
-    def __post_init__(self):
-        self.profile = SmoothlyBrokenPowerLaw1D(amplitude=self.amplitude,
-                                 x_break = self.v_break_position,
-                                 alpha_1 = self.exponents[0],
-                                 alpha_2 = self.exponents[1],
-                                 delta = self.delta)
-        
-    def __call__(self, v):
-        return self.profile(v)
-
 # Environment class, contains all the parameters of the environment at a given time and radius, the inputs to the NLTE calculation
 # The following parameters are calculated from the input parameters:
 #   - Doppler shifted temperature
@@ -140,49 +195,85 @@ class Environment:
     t_d: float = 1.43 # days. Yes Days. The second cgs unit of time, apparently.
     T_phot: float = 4400  # K
     M_ejecta: float = 0.04 # solar masses ejected
-    mass_fraction: float = 0.002 # mass fraction of helium
-    atomic_mass: float = 88 # atomic mass of helium [u]
+    mass_fraction: float = 0.04 # mass fraction of strontium/helium
+    atomic_mass: float = 88 # atomic mass of strontium/helium [u]
+    mean_mass_rprocess: float = 140
     photosphere_velocity: float = 0.245 # photosheric velocity as a fraction of c
     line_velocity: float = 0.245 # velocity of the region to calculate at as a fraction of c
-
+    maximum_velocity: float = 0.50 # of the ejecta, in fraction of 'c'
+    density_profile: MultiBrokenPowerLawProfile = field(default_factory=lambda: MultiBrokenPowerLawProfile(exponents=[2,5,15], v_breaks=[0.25,0.38], deltas=[0.01,0.01]))
     # calculated values (Will be calculated from the input values)
     spectrum : BlackBody = None # Experienced spectrum at the ROI. Contains the doppler shifted temperature
     T_electrons: float = None # K temperature of the electrons (doppler shifted photosphere temperature)
     n_e: float = None # count/cm^3	
     n_He: float = None # count/cm^3
-    q_dot: float = None # eV/s/ion
+    eps_10: float = 1 # times 10^10 erg/s/g; controls the specific heating rate
+    f_e: float = 2 # number of free electrons per atom
     # Calculate derived values based on the input values
     def __post_init__(self):
         # the line velocity can never be lower than the photosphere velocity because of occultation
-        self.line_velocity = np.maximum(self.line_velocity, self.photosphere_velocity)
-        # Doppler shifted temperature according to the paper. Note that the paper incorrectly did not do this
-        delta_v = self.line_velocity - self.photosphere_velocity
-        # commenting out the dopler shift reproduce Tarumi's results
-        self.T_phot = self.T_phot/(1/np.sqrt(1 - delta_v**2) * (1+delta_v)) # Doppler shifted temperature
+        #self.line_velocity = np.maximum(self.line_velocity, self.photosphere_velocity)
+        # Doppler shifted temperature according to the paper. Note that Tarumi+23 did not do this
+        delta_v = np.maximum(self.line_velocity - self.photosphere_velocity, 0.) # safety in case v < v_phot
         if self.T_electrons is None: # if not set as anything, let radiation temperature = electron tempearture
             self.T_electrons = self.T_phot
+        # commenting out the dopler shift reproduce Tarumi's results
+        self.T_phot = self.T_phot/((1 + delta_v)/np.sqrt(1 - delta_v**2))# Doppler shifted temperature
+        self.T_electrons = self.T_electrons/((1+delta_v)/np.sqrt(1 - delta_v**2))
+        # calculate W: geometric dilution factor
+        if self.line_velocity <= self.photosphere_velocity: # a safety check
+            W=0.5 # NOTE: W is not defined behind the photosphere. 
+            # Therefore, any calculation of the radiation field or level populations behind the photosphere should be ignored 
+            # in practice, this doesn't affect any spectrum calculations as long as v_phot is appropriately defined.
         else:
-            self.T_electrons = self.T_electrons#* (1 + self.line_velocity)**1.3#/(1/np.sqrt(1 - delta_v**2) * (1+delta_v))
-        W = 0.5*(1-np.sqrt(1-(self.photosphere_velocity/self.line_velocity)**2)) # geometric dilution factor
+            W = W_rel(self.line_velocity, self.photosphere_velocity)#0.5*(1-np.sqrt(1-(self.photosphere_velocity/self.line_velocity)**2)) # geometric dilution factor
         self.spectrum = BlackBody(self.T_phot * u.K, scale=W*u.Unit("erg/(s Hz sr cm2)")) 
-        
-        self.ne_profile = self.normalize_density(BrokenPowerLawProfile(exponents=[3,10], v_break_position=0.2))
-        
-        if self.n_e == None:
-            self.n_e = self.ne_profile(self.line_velocity) * self.t_d**-3#1.5e8 * (self.line_velocity/0.2)**-5 * self.t_d**-3 # Extracted from the paper, see electron_model_reconstruction.ipynb
-        else:
-            self.n_e /= self.t_d**3 
-        
-        if self.n_He == None:
-            self.n_He = self.n_e * self.mass_fraction#get_density_profile(self.M_ejecta, self.atomic_mass, self.mass_fraction)(self.line_velocity, self.t_d)
-        else:
-            self.n_He = self.n_He / self.t_d**3
-        #    print("n_Sr=", self.n_He, f"for line velocity {self.line_velocity} mass fraction", self.mass_fraction)
-        
 
-        self.q_dot = 1 * self.t_d**-1.3 # Radiative power of non-thermal electrons
+        # the mean mass number, including helium AND r-process nuclei
+        self.mean_mass_number = 1 / ((self.mass_fraction/self.atomic_mass) + (1 - self.mass_fraction)/self.mean_mass_rprocess)
+        # if there's 75% helium, and 25% r-process ejecta, that is going to lower the "mean mass number"
+        # of a particle chosen at random. It will be closer to helium mass than r-process mass
+        # It is important to take this into account because the per particle heating rate would decrease
+        base_profile = self.density_profile
+        self.r_process_density = self.normalize_density(base_profile, self.mean_mass_rprocess)
+        self.density_profile = self.normalize_density(base_profile,  self.mean_mass_number)
+        self.species_density_profile = self.normalize_density(base_profile, self.atomic_mass)
+        # normalize the electron density profile
+        # adjust the radial structure of number of free electrons per atom; such that it starts at 2, and increases to 4.
+        self.f_e *= (1 + 0.5*(self.line_velocity - self.photosphere_velocity)/(self.maximum_velocity - self.photosphere_velocity))
+        # electron density
+        self.n_e = self.f_e * self.r_process_density(self.line_velocity) * self.t_d**-3
+        # number density of strontium or helium atoms.
+        self.n_He = self.mass_fraction * self.species_density_profile(self.line_velocity) * self.t_d**-3
+        #if self.atomic_mass == 4:
+        #    self.n_e = 0.2 * self.n_He+ (1-self.mass_fraction)*self.f_e*self.r_process_density(self.line_velocity) * self.t_d**-3#self.f_e * self.density_profile(self.line_velocity) * self.t_d**-3 #1.5e8 * (self.line_velocity/0.2)**-5 * self.t_d**-3 # Extracted from the paper, see electron_model_reconstruction.ipynb
+        self.rho = (self.density_profile(self.line_velocity) / u.cm**3)*(consts.m_p * self.mean_mass_number) * self.t_d**-3
+        # Kasen & Barnes (2019) derived analytic expressions for thermalization efficiency and timescales
+        # they depended on a factor 'eta' which is exactly 1 for constant density sphere, but varies when you have a
+        # density profile. I'm going to calculate this eta.
+        rho_constant_density = (self.M_ejecta * u.Msun) / ((4/3) * np.pi * (self.maximum_velocity * consts.c * self.t_d * u.day)**3)
+        eta = (self.rho/rho_constant_density).cgs
+        #print("rho:", self.rho.cgs)
+        #print("Constant density sphere", rho_constant_density.cgs)
+        #print("For v=", self.line_velocity, "eta: ", eta)
+        #exit()
+        # the electron thermalization timescale, in days
+        self.t_e = 15 * eta**(2/3) * (self.M_ejecta/0.01)**(2/3) * (self.maximum_velocity/0.2)**-2
+        #print("v=", self.line_velocity, " t_e: ", t_e, "days")
+        # gamma ray thermalization timescale
+        # NOTE: once again this was derived by them for a uniform density sphere and needs corrections
+        #t_gamma = 1.3*(self.M_ejecta/0.05)**(1/2) * (self.maximum_velocity/0.1)**-1
+        # the total thermalization efficiency = electrons + gamma rays
+        f_therm = lambda t: 0.2 * (1 + t/self.t_e)**-1.5 #+ 0.5 * (1 - np.exp(-t_gamma**2/t**2))
+        # Compute the radioactive per particle heating rate
+        self.q_dot = ((self.eps_10 * 10**10 * u.erg/u.s/u.g)
+                         * self.mean_mass_number * u.u).to("eV/s").value \
+                        * f_therm(self.t_d) # Thermalization efficiency of the particles
+        #print("Value of q_dot at 1 day:", self.q_dot)
+        #self.q_dot = 1
+        self.q_dot *= self.t_d**-1.3
 
-    def normalize_density(self, profile):
+    def normalize_density(self, profile, mass_number):
         def dM__dv(v):
             r = (v * consts.c * 1 * u.day).to("cm")#.value
             dMdV = profile(v) * u.g / u.cm**3
@@ -190,21 +281,27 @@ class Environment:
             drdv = (1 * u.day)
             dMdv = ((dMdV) * (dVdr) * (drdv))
             return (consts.c * dMdv).cgs.value
-        N_atoms = (self.M_ejecta * u.M_sun / (self.atomic_mass * u.u)).cgs.value
+        N_atoms = (self.M_ejecta * u.M_sun / (mass_number * u.u)).cgs.value
         norm_constant = N_atoms / quad(dM__dv, 0.1, 0.5)[0]
         #print("Normalization constant", norm_constant)
         #print(profile(0.2), "after normalization", norm_constant *profile(0.2)/1e8)
-        return lambda v: norm_constant * profile(v)
+        # adjust the profile's amplitude
+        profile.amplitude *= norm_constant
+        return MultiBrokenPowerLawProfile(exponents=profile.exponents,
+                                          v_breaks=profile.v_breaks,
+                                          deltas=profile.deltas,
+                                          amplitude=profile.amplitude)
+        #return lambda v: norm_constant * profile(v)
 
 
-def estimate_tau(env, states, y, A, mass_fraction, mode='non-LTE', srII_fraction=None):
+def estimate_tau(env, states, y, A, mode='non-LTE', srII_fraction=None):
     if mode == 'non-LTE':
         assert y.T.shape[0] == len(states.all_names)
-        n = y.T[:len(states.names)] * env.n_He / u.cm**3 #get_density_profile(env.M_ejecta, env.atomic_mass, mass_fraction)(env.line_velocity, env.t_d) \
+        n = y.T[:len(states.names)] * env.n_He / u.cm**3 
                                        # / u.cm**3
     else:
-        # if LTE, then provide a SrII fraction from LTE ionization calc.        assert np.isfinite(srII_fraction)
-        n = y.T * srII_fraction * env.n_He / u.cm**3# get_density_profile(env.M_ejecta, env.atomic_mass, mass_fraction)(env.line_velocity, env.t_d)\
+        # if LTE, then provide a SrII fraction from LTE ionization calc.
+        n = y.T * srII_fraction * env.n_He / u.cm**3
                                     
     eps0 = 1/(4 * np.pi) # i dont like gauss units
     tau = np.zeros((len(n), len(n)))
@@ -217,14 +314,13 @@ def estimate_tau(env, states, y, A, mass_fraction, mode='non-LTE', srII_fraction
                 continue
             lam = dE.to("cm", equivalencies=u.spectral())
             tau[i,j] = lam**3*eps0 * A[i,j]* u.s**-1 * n[i]/2 * (states.multiplicities[j]/ states.multiplicities[i] - n[j]/n[i]) * (env.t_d * u.day)
-    # calculate optical depth and escape probability        
+            if np.isnan(tau[i,j]):
+                tau[i,j] = 0.
     tau = np.maximum(tau,tau.T)+1e-8
-    #xd = lam**3*eps0 * A[i,j]* u.s**-1 * n[i]/2 * (states.multiplicities[j]/ states.multiplicities[i] - n[j]/n[i]) * (environment.t_d * u.day).to('s')
-    #print('unit of this thing is', xd.unit)
     return tau
 
 
-def estimate_LTE_tau(environment, states, level_pops, srII_fraction, radiative_process, mass_fraction, relaxation_steps=10):
+def estimate_LTE_tau(environment, states, level_pops, srII_fraction, radiative_process, relaxation_steps=10):
     # what fraction of it is Sr II? i.e. Sr II populations compared to Sr I, II, III, IV, V combined;
     # estimated beforehand
     # save the original rates
@@ -234,10 +330,10 @@ def estimate_LTE_tau(environment, states, level_pops, srII_fraction, radiative_p
 
     # now calculate tau along with escape probability correction.
     tau_prev = None
-    beta = 999.
+    beta = 1
     # perform a few relaxation steps to get the correct sobolev depth
     for _ in range(relaxation_steps):
-        tau = estimate_tau(environment, states, level_pops, radiative_process.A, mass_fraction, 
+        tau = estimate_tau(environment, states, level_pops, radiative_process.A, 
                                 srII_fraction=srII_fraction,mode='LTE')
         if tau_prev is None:
             tau_prev = tau
@@ -256,7 +352,7 @@ def estimate_LTE_tau(environment, states, level_pops, srII_fraction, radiative_p
 # First the NLTE equations are solved assuming optically thin conditions, 
 # then the sobolev depth is calculated, the transition rates are adjusted, and the NLTE equations are solved again
 # These are 
-def solve_NLTE_sob(environment, states, nlte_solver, mass_fraction, relaxation_steps = 10): 
+def solve_NLTE_sob(environment, states, nlte_solver, relaxation_steps = 10): 
     get_process = lambda solver, process: [p for p in solver.processes if isinstance(p, process)][0]
     radiative_process = get_process(nlte_solver, RadiativeProcess)
     # save the original rates
@@ -265,12 +361,17 @@ def solve_NLTE_sob(environment, states, nlte_solver, mass_fraction, relaxation_s
     stimulated_emission_rate = radiative_process.stimulated_emission_rate
 
     tau_prev = None
-    beta = 999. # purposely initialize to a ridiculously large value; beta is always <= 1
+    beta = 1 # beta is always <= 1
     # perform a few relaxation steps to get the correct sobolev depth
 
     for _ in range(relaxation_steps):
-        _, y = nlte_solver.solve(1e6)
-        tau = estimate_tau(environment, states, y[:,-1], radiative_process.A, mass_fraction)
+        y = nlte_solver.solve_steady_state()#(1e6)
+        tau = estimate_tau(environment, states, y, radiative_process.A)
+        if np.any(np.isnan(tau)):
+            print("Optical depth is NaN! at", _)
+            print(tau)
+            #print("For level populations", y)
+            #exit()
         if tau_prev is None:
             tau_prev = tau
         tau = (tau + tau_prev)/2
@@ -283,49 +384,35 @@ def solve_NLTE_sob(environment, states, nlte_solver, mass_fraction, relaxation_s
         radiative_process.stimulated_emission_rate = stimulated_emission_rate * beta
 
     # to see what these look like while steady-state solution is reached
-    t, occupancy_all = nlte_solver.solve(1e6)
+    occupancy_all = nlte_solver.solve_steady_state() #solve(1e6)
     '''tau_all_timesteps = np.array([
                             estimate_tau(
                                 environment, states,
                                 occupancy_all[:,i:i+1][:,0],
-                                radiative_process.A, mass_fraction)
+                                radiative_process.A)
                             # for each time step while solving.
                             for i in range(len(t))])
-
-    # line luminosity dictates the cooling rate and emission strength
-    line_luminosities = np.zeros_like(tau)
-    for i in range(len(states.names)):
-        for j in range(len(states.names)):
-            dE = states.energies[j] - states.energies[i]
-            if dE >= 0: continue
-            line_luminosities[i,j] = (environment.n_He*occupancy_all[j,-1]*dE*radiative_process.A[j,i]).cgs.value#*beta[i,j]
-            # just make it a symmetric matrix to avoid confusion
-            line_luminosities[j,i] = line_luminosities[i,j]'''
+    '''
             
-    return t, occupancy_all, tau, beta #tau_all_timesteps, line_luminosities#, nlte_solver
+    return occupancy_all, tau, beta #tau_all_timesteps, line_luminosities#, nlte_solver
 
 
-'''print("occupancy", occupancy_all[j,-1])
-            print(r"\beta*A", radiative_process.A[i,j])
-            print(r"A[j,i]", radiative_process.A[j,i])
-            print(f"Luminosity of this line {-dE.to('nm', equivalencies=u.spectral())}nm: ", line_luminosities[i,j])
-'''
-                #print("done calculating, now just plotting")
-'''fig, ax = plt.subplots()
-    for i in range(len(tau)):
-        for j in range(len(tau)):
-            if i <= j: continue
-            lamb = np.abs(states.energies[i] - states.energies[j]).to('AA', equivalencies=u.spectral())
-            ax.plot(np.linspace(1, len(tau_all), len(tau_all)), np.array(tau_all)[:,i,j], label=f'${lamb.value:.0f}\AA$')
-            ax.set_ylabel(r"$\tau$")
-            ax.set_xlabel('Relaxation Step')
-    tau_arr = np.array(tau_all)[:,0,-1]
-    tau_mean = [sum(tau_arr[i:i+1])/2 for i in range(len(tau_arr))]
-    print("Mean of the solution\n", tau_mean)
-    #print("Difference in tau", np.diff(np.array(tau_all)[:,0,-1]))
-    #ax.set_yscale("log")
-    ax.legend(loc='upper right')
-    plt.show()'''
+
+def steady_state_eig(rate_matrix):
+    #if np.any(np.isnan(rate_matrix)):
+    #    print("NaN values found in", rate_matrix)
+    #    exit()
+    eigenvalues, eigenvectors = np.linalg.eig(rate_matrix)
+    index = np.argmin(np.abs(eigenvalues))
+    steady_state = eigenvectors[:, index].real
+    # Adjust sign so that most entries are positive.
+    if np.sum(steady_state < 0) > np.sum(steady_state >= 0):
+        steady_state = -steady_state
+    # Force nonnegative (this should not be necessary if the math is perfect)
+    steady_state = np.maximum(steady_state, 0)
+    steady_state = steady_state / steady_state.sum()
+    return steady_state
+    
 
 # primary class, contains all the states and processes, and solves the system of differential equations
 class NLTESolver:
@@ -344,6 +431,21 @@ class NLTESolver:
     def get_transition_rate_matrix(self):
         return sum([process.get_transition_rate_matrix() for process in self.processes])
 
+    def solve_steady_state(self):        
+        rate_matrix = self.get_transition_rate_matrix()
+        #print("Does this matrix contain NaNs initially?")
+        #print(rate_matrix)
+        if np.any(np.isnan(rate_matrix)):
+            print("Yes there are NaN values here")
+            print(self.environment)
+            for process in self.processes:
+                process_matrix = process.get_transition_rate_matrix()
+                if np.any(np.isnan(process_matrix)):
+                    print("NaNs are in", process.name, "matrix")
+                    print(process_matrix)
+        np.fill_diagonal(rate_matrix, -np.sum(rate_matrix, axis=0) + np.diag(rate_matrix))
+        return steady_state_eig(rate_matrix)
+    
     def solve(self, times):        
         rate_matrix = self.get_transition_rate_matrix()
         np.fill_diagonal(rate_matrix, -np.sum(rate_matrix, axis=0) + np.diag(rate_matrix))
@@ -386,7 +488,8 @@ class CollisionProcess:
         if sum('He' in s for s in self.states.ionization_species) > 0:
             return NLTE.collision_rates.get_collision_rates_Ralchenko(self.states, self.environment.T_electrons)*self.environment.n_e
         else: # for strontium
-            return NLTE.collision_rates.get_effective_strength_mulholland(self.states, self.environment.T_electrons)*self.environment.n_e
+            return NLTE.collision_rates.get_collision_rates_mulholland(self.states, self.environment.T_electrons)*self.environment.n_e \
+                    + NLTE.collision_rates.get_collisional_ionization_rates_strontium(self.states, self.environment.T_electrons)*self.environment.n_e
     
 # Handles state -> state transitions due to radiative processes (spontaneous emission, stimulated emission and absorption)
 class RadiativeProcess:
@@ -409,7 +512,6 @@ class RadiativeProcess:
         
         #print("The multiplicities are:", self.states.multiplicities)
         #print("Energies:", self.states.energies)
-        
         nu = np.maximum(np.abs(E_diff.to(u.Hz, equivalencies=u.spectral())), 1 * u.Hz)
         F_nu = (2 * consts.h * nu**3) / consts.c**2
         B_stimulation = A / F_nu
@@ -417,7 +519,6 @@ class RadiativeProcess:
         rho_nu = u.sr * self.environment.spectrum(nu)
         stimulation_rate = rho_nu * B_stimulation
         absorbtion_rate = rho_nu * B_absorbtion
-        #print("A values", A)
         return A.to("1/s").value, stimulation_rate.to("1/s").value, absorbtion_rate.to("1/s").value
         
 
@@ -431,24 +532,33 @@ class PhotoionizationProcess:
     def __init__(self, states, environment):
         self.states = states
         self.environment = environment
-        self.ionization_rates = get_ionization_rates(states, environment.spectrum)
+        if 'HeII' in self.states.ionization_species:
+            self.ionization_rates = get_ionization_rates(states, environment.spectrum)
+        elif "Sr III" in self.states.ionization_species:
+            self.ionization_rates = get_ionization_rates_strontium(states, environment.spectrum)
         self.name = "Photoionization"
         
     def get_transition_rate_matrix(self):
         coeff_mat = np.zeros((len(self.states.all_names),len(self.states.all_names)))
-        coeff_mat[self.states.all_names.index("HeII"), :len(self.states.names)] = self.ionization_rates
+        if 'HeII' in self.states.ionization_species:
+            coeff_mat[self.states.all_names.index("HeII"), :len(self.states.names)] = self.ionization_rates
+        else:
+            # Sr II -> III photoionization
+            coeff_mat[self.states.all_names.index("Sr III"), :len(self.states.names)] = self.ionization_rates
+            #coeff_mat[:len(self.states.names), self.states.all_names.index("Sr I")] = 1e6
         return coeff_mat
         
 class RecombinationProcess:
     def __init__(self, states, environment):
         self.states = states
         self.environment = environment
-        self.alphaHI = get_HeI_recombination_funcs(tuple(states.names))
-        self.alphaHII = get_HeII_recombination_func()
-        self.alphaHeI_tot = get_total_HeI_recombination_coeff()
-
+        self.alphaHeII = get_HeII_recombination_funcs(tuple(states.names))
+        self.alphaHeIII = get_HeIII_recombination_func()
+        self.alphaHeII_tot = get_total_HeII_recombination_coeff()
+        self.alphaSrII = load_SrII_recombination_rates()
         self.alphaSrIII = load_SrIII_recombination_rates()
         self.alphaSrIV = load_SrIV_recombination_rates()
+        self.alphaSrV = load_SrV_recombination_rates()
         self.name = "Recombination"
 
     def get_rate_matrix_Sr(self):
@@ -459,14 +569,15 @@ class RecombinationProcess:
         all_names  = self.states.all_names
         coeff_mat = np.zeros((len(all_names), len(all_names)))
         coeff_mat[all_names.index('Sr I'), :len(self.states.names)] \
-                        = self.alphaHeI_tot(np.log10(T)) * self.environment.n_e
-        # NOTE: Currently, the way it's working, it's equally likely to populate any Sr II level (upon recombination)
-        # in a 1:1:1:1 rate
+                        = self.alphaSrII(np.log10(T)) * self.environment.n_e #self.alphaHeI_tot(np.log10(T))
+        # NOTE: for strontium we are not using level-resolved recombination rates because the number of bound states included is limited
+        # instead the total recombination rate is split into different energy levels by their multiplicities.
+        # this choice doesn't seem to have negligible impact for the case of strontium.
         coeff_mat[ :len(self.states.names), all_names.index('Sr III')] = \
-              self.alphaSrIII(np.log10(T)) * self.environment.n_e / len(self.states.names)
+              self.alphaSrIII(np.log10(T)) * self.environment.n_e * (self.states.multiplicities / sum(self.states.multiplicities))
         coeff_mat[all_names.index('Sr III'), all_names.index('Sr IV')] = self.alphaSrIV(np.log10(T)) * self.environment.n_e
         if 'Sr V' in self.states.ionization_species:
-            coeff_mat[all_names.index('Sr IV'), all_names.index('Sr V')] = self.alphaSrIV(np.log10(T)) * self.environment.n_e
+            coeff_mat[all_names.index('Sr IV'), all_names.index('Sr V')] = self.alphaSrV(np.log10(T)) * self.environment.n_e
         return coeff_mat
 
     def get_transition_rate_matrix(self):
@@ -474,9 +585,9 @@ class RecombinationProcess:
             return self.get_rate_matrix_Sr()
         coeff_mat = np.zeros((len(self.states.all_names),len(self.states.all_names)))
         T = self.environment.T_electrons
-        for name, func in self.alphaHI.items():
+        for name, func in self.alphaHeII.items():
             coeff_mat[self.states.all_names.index(name), self.states.all_names.index("HeII")] = func(np.log10(T)) * self.environment.n_e
-        coeff_mat[self.states.all_names.index("HeII"), self.states.all_names.index("HeIII")] = self.alphaHII(np.log10(T)) * self.environment.n_e
+        coeff_mat[self.states.all_names.index("HeII"), self.states.all_names.index("HeIII")] = self.alphaHeIII(np.log10(T)) * self.environment.n_e
         return coeff_mat
     
 class HotElectronIonizationProcess:
@@ -487,7 +598,7 @@ class HotElectronIonizationProcess:
             self.w = [593, 3076] # work per ionization in eV for HeII and HeIII respectively
         else:
             # assume strontium, values as per Tarumi+23
-            self.w = np.array([124, 272, 444, 608, 822])#*10
+            self.w = np.array([124, 272, 444, 608, 822])
         self.name = "Non-thermal electrons"
         
     def get_transition_rate_matrix(self):
@@ -542,6 +653,57 @@ def get_ionization_rates(states, spectrum):
         ionization_rates.append(np.trapz(x=nu, y=ionization_flux_article).to(1/u.s).value) 
     return np.array(ionization_rates) * 4 * np.pi # TODO find out why the 16*pi is needed
 
+@lru_cache
+def get_ionization_rates_strontium(states, spectrum):
+    ionization_rates = []
+    def load_photoionization_SrII():
+        # in principle there's a file which contains the energy configuration etc. in order,
+        # in case I need to cross-match the states
+        # but that didn't matter here since the bottom 5 states in Sr II are well-separated.
+        data_path = "./atomic_data/photoionization/x3837.op_UPDATED"
+        with open(data_path) as f:
+            contents = f.readlines()
+            # I will read lines in the file and update the 'count' of the line number I start at
+            count = 0
+            while count <= len(contents) - 1:
+                i, NZ, NE, iSLP, twoJ, E_IP, N_points = np.loadtxt(data_path, skiprows=0, max_rows=1)
+                count += 1
+                if count >= len(contents):
+                    break
+                # i: some index
+                # NZ: no of protons, NE: no of electrons
+                # SLP are the spin, L quantum number, and parity.
+                # twoJ = 2J of the level; E_IP is the ionization potential from this specific level level.
+                # N_points is the length of the cross section table for that level 
+                dat = np.loadtxt(data_path, skiprows=count, max_rows=int(N_points))
+                count += int(N_points) # jump to the the next level
+                #print("Number of points:", N_points)
+                #
+                S, L, P = str(int(iSLP))
+                L = "SPDFGH"[int(L)]
+                # level names are e.g. 2D 3/2
+                level_name = S + L + ' ' + f'{int(twoJ)}/2'
+                #print("The level is:", level_name)
+
+                # now compute the rate from the cross section
+                #print(dat)
+                if len(dat) < 1:
+                    break
+                # the ionization energy of Sr II is actually 8.107E-1 Rydbergs
+                # but in David's calculations it's slightly higher. I'm adjusting by rescaling
+                # all energies in his tables
+                rescale = 8.107E-1/8.608E-1
+                photon_energy = rescale * (dat[:,0] * consts.Ryd).to(u.eV, equivalencies=u.spectral())
+                cross_section = (dat[:,1] * u.Mbarn)
+                nu = photon_energy.to(u.Hz, equivalencies=u.spectral())
+                integrand = 4 * np.pi * u.sr * (spectrum(nu)/photon_energy) * cross_section
+                rate = np.trapz(x=nu, y=(integrand)).to(1/u.s).value
+                ionization_rates.append(rate)
+                #print("Calculated rate:", rate)
+    load_photoionization_SrII()
+    #ionization_rates[0] = ionization_rates[0] * 10
+    #print(ionization_rates)
+    return np.array(ionization_rates)
 
 @lru_cache
 def get_A_table_helium():
@@ -600,6 +762,7 @@ def get_A_rates_He(names):
         weighted_A = np.average(subtable["A_rates"], weights = subtable["g_k"])
         A_coefficients[names.index(lower_name),names.index(upper_name)] += weighted_A
     return A_coefficients
+
 @lru_cache
 def get_A_rates(names):
     nist_table = NLTE.NLTE_model.get_A_table()
@@ -617,6 +780,11 @@ def get_A_rates(names):
 
 
 @lru_cache
+def load_SrII_recombination_rates():
+    SrII_dat = np.loadtxt("./atomic_data/recombination/singh/singh_sr+_recombination.csv", skiprows=1, delimiter=',')
+    return interp1d(np.log10(SrII_dat[:,0]), SrII_dat[:,1])
+
+@lru_cache
 def load_SrIII_recombination_rates():
     # columns = T, DR, RR, RR+DR
     SrIII_dat = np.loadtxt('./atomic_data/recombination/SrIII-SrII_DR_RR.dat', skiprows=1, delimiter=',')
@@ -628,6 +796,10 @@ def load_SrIV_recombination_rates():
     SrIV_dat = np.loadtxt('./atomic_data/recombination/SrIV-SrIII_DR_RR.dat', skiprows=1, delimiter=',')
     return interp1d(np.log10(SrIV_dat[:,0]), SrIV_dat[:,3])
 
+@lru_cache
+def load_SrV_recombination_rates():
+    SrIV_dat = np.loadtxt('./atomic_data/recombination/SrV-SrIV_DR_RR.dat', skiprows=1, delimiter=',')
+    return interp1d(np.log10(SrIV_dat[:,0]), SrIV_dat[:,3])
 
 @lru_cache()
 def load_cross_sections():
@@ -675,15 +847,15 @@ def get_collision_strengths(select_state_names, T):
         collision_strengths[i_index, f_index] = rate * w_ratio * np.exp(delta_E/(consts.k_B* T))
     return collision_strengths
 
-# Calculate recombination coefficients
+# Get recombination coefficients for He III -> II
 @lru_cache()
-def get_HeII_recombination_func():   
+def get_HeIII_recombination_func():   
     return interp1d([3.0, 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 4.0], 
                     [9.73e-12, 8.42e-12, 7.28e-12, 6.28e-12, 5.42e-12, 4.67e-12, 4.02e-12, 3.46e-12, 2.96e-12, 2.55e-12, 2.18e-12])
 
-# Returns the collision strenths, which should be mutliplied with the electron density to get the rates
+# Returns the recombination coefficient for He II-> He I, which should be mutliplied with the electron density to get the rates
 @lru_cache() 
-def get_HeI_recombination_funcs(select_state_names):
+def get_HeII_recombination_funcs(select_state_names):
     T, recombination_dict, total_recomb_rate = read_recombination_data()
     subset_dict = {name: data for name, data in recombination_dict.items() if name in select_state_names and name != "11S"}
     subset_sum = sum(subset_dict.values(), T*0)
@@ -693,10 +865,12 @@ def get_HeI_recombination_funcs(select_state_names):
     renormalized_dict["11S"] = interp1d(np.log10(T), ground_coeff)
     return renormalized_dict
 
-# The Bates approximation is actually meant for ..
-# from the electronic configuration (1s2 for He I, 5s2 for Sr I, and similar for the He II <-> Sr II)
+# This returns the total recombination coefficient (summing over all states)
+# from He II -> He I. I was using this for testing purposes, actually in the Sr II model.
+# in the helium model, it's actually the state specific He II -> I recombination rates that
+# are used
 @lru_cache()
-def get_total_HeI_recombination_coeff():
+def get_total_HeII_recombination_coeff():
     # instead of state-specific recombination rates, total-recombination rates are assumed
     # and we will test the sensitivity to whether entirety the ground or metastables are pop
     return interp1d(np.linspace(3., 4., 11, endpoint=True), # between 1,000 to 10,000 K

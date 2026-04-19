@@ -47,6 +47,24 @@ def W(r, r_min):
     return (1 - jnp.sqrt(1 - (r_min/r)**2)) / 2
 
 @jax.jit
+def W_rel(v, v_phot):
+    """
+    Geometric dilution while taking into account specific intensity Doppler transformation
+     and relativistic angle aberrations. See Arya et al (2026) Appendix A for a derivation.
+    """
+    beta_phot = v_phot/c
+    beta_v = v/c
+    # Lorentzian difference of v_phot and v, in units of c
+    beta = (beta_phot - beta_v)/(1 - beta_phot*beta_v)
+    # Lorentz factor
+    gamma = 1/jnp.sqrt(1 - beta**2)
+    # cutoff angle cosine up to which rays will be seen
+    mu_c = jnp.sqrt(1 - (v_phot / v)**2)
+    # corrected for angle aberrations
+    mu_c_prime = (mu_c - beta)/(1 - mu_c*beta)
+    return 0.5*gamma*(1 - mu_c_prime)*(1 + (beta/2)*(1 + mu_c_prime))
+
+@jax.jit
 def calc_r(p: float, z: float):
     return jnp.sqrt(p**2 + z**2)
 
@@ -77,7 +95,7 @@ def calc_z(p: float, t: float, delta: np.array):
          data_fields=['tau_grid_eq', 'tau_grid_polar', 'escape_prob_eq', 'escape_prob_polar',
                       'velocity_grid', 'g_upper', 'g_lower', 'n_upper', 'n_lower'],
          meta_fields=['wavelength'])
-@dataclass
+@dataclass(eq=False) # prevent class from defining an `__eq__()` method
 class LineTransition:
     """
     Holds the line transition information, along with the level populations and optical depth
@@ -134,10 +152,8 @@ class Photosphere:
         self.r_min = self.v_phot * self.t_d#).to("cm").value
         self.line_wavelengths = np.array([line.wavelength for line in self.line_list])# * u.cm
         self.rest_frequencies = (self.line_wavelengths * u.cm).to("Hz", equivalencies=u.spectral()).value
-        #self.v_phot = self.v_phot.to("cm/s").value
-        #self.v_max = self.v_max.to("cm/s").value
-        #self.t_d = self.t_d.to("s").value
-        #print("Initializing Photosphere for lines", self.line_wavelengths*1e7)
+        if len(self.line_list) == 0:
+            print("Warning! Line list in the Photosphere object is empty.")
 
 
     @jax.jit
@@ -165,46 +181,40 @@ class Photosphere:
                         tau_)
     
     @jax.jit
-    def source_function(self, nu, v, z, r, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0, continuum, mode='dilute-LTE'):
+    def source_function(self, nu, v, z, r, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0, mode='mean-intensity'):
         """
         The source function, defined as the ratio of the emissivity to the absorption coefficient
         has the following form.
+        This is the comoving frame source function, and later needs to be transformed to the observer frame.
         """
-        if mode == 'dilute-LTE':
-            T = self.continuum.temperature.value#self.T_phot_comoving#
-            # the source function would be the diluted Planck function, with doppler shifted temperature
-            return W(v, self.v_phot) * (2 * h * nu**3 / c**2) / (jnp.exp(h * nu / (k_B * T)) - 1)
+        if mode == 'mean-intensity':
+            T = self.T_phot_comoving
+            # the source function would be the diluted Planck function
+            return W_rel(v, self.v_phot) * (2 * h * nu**3 / c**2) / (jnp.exp(h * nu / (k_B * T)) - 1)
+            # return delta_factor(mu, beta)**-3 * 
         else:
             # explicitly calculate from level populations
+            # the level populations are given from the NLTE calculation
             n_u = 10**jnp.interp(v / c, v_grid, jnp.log10(n_u_grid))
             n_l = 10**jnp.interp(v / c, v_grid, jnp.log10(n_l_grid))
-            denom = (g_u * n_l) / (g_l * n_u)
-            denom = jnp.maximum(denom, 1)
-            return  (2 * h * nu**3 / c**2) / (denom - 1)
+            return  (2 * h * nu_0**3 / c**2) / ((g_u * n_l) / (g_l * n_u) - 1)
 
     @jax.jit
-    def S(self, nu, p, z, r, v, sob_esc_prob, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0, continuum, mode='level-pop'):
+    def S(self, nu, p, z, r, v, sob_esc_prob, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0):
         """
         A helper function for calling the source function, and actually checking whether the source function is finite
         in this region. Also gives some choice between which type of source function to assume.
         """
         outside_photosphere = (r < self.r_min) | (r > self.r_max)
-        occulted_region = (z < 0) & (p <self.r_min)
+        occulted_region = (z < 0) & (p < self.r_min)
         
-        mu = z / r
+        mu = z/r
         beta = v/c
         gamma = lambda beta: 1/(jnp.sqrt(1 - beta**2))
         delta_factor = 1/(gamma(beta) * (1 - mu*beta))
-        if mode == 'level-pop':
-            # the level populations are given from the NLTE calculation
-            return jnp.where(outside_photosphere | occulted_region,
-                            1e-10,
-                            delta_factor**3 * self.source_function(nu, v, z, r, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0, continuum)
-                            )
-        else:
-            return jnp.where(outside_photosphere | occulted_region,
+        return jnp.where(outside_photosphere | occulted_region,
                         1e-10,
-                        W(r, self.r_min)*continuum
+                        delta_factor**3 * self.source_function(nu, v, z, r, g_u, g_l, n_u_grid, n_l_grid, v_grid, nu_0)
                         )
     
     @jax.jit
@@ -228,7 +238,7 @@ class Photosphere:
         r_arr  = calc_r(p, z_arr)
         v_arr = r_arr/self.t_d
 
-        # project to sky-plane coordinates
+        # project to cartesian-plane coordinates
         x = p * jnp.cos(phi) 
         y = p * jnp.sin(phi)
         # check if it falls within the "polar" cones or not
@@ -246,18 +256,17 @@ class Photosphere:
                                                                                 line.sob_esc_prob_polar(v),
                                                                                 line.sob_esc_prob_eq(v)),
                                                                     line.g_upper, line.g_lower, line.n_upper, line.n_lower,
-                                                                    line.velocity_grid, line.nu_0, continuum)
+                                                                    line.velocity_grid, line.nu_0)
         
         tau_i = jnp.zeros_like(z_arr)
         _Si = jnp.zeros_like(z_arr)
         for i, line in enumerate(self.line_list):
             tau_i = tau_i.at[i].set(self.tau(line, p, z_arr[i], r_arr[i], v_arr[i], inside_polar[i]))
             _Si = _Si.at[i].set(S_i(line, p, z_arr[i], r_arr[i], v_arr[i], inside_polar[i]))
-        
+
         # now set the ordering in which the tau and source function terms should be summed up.
         tau_i = jnp.array(tau_i)[order]
         _Si = jnp.array(_Si)[order]
-        
         # summation is as per eqn (22) of Jeffrey & Branch (1990)
         I_abs = self.I(p, continuum)*jnp.exp(-jnp.sum(tau_i))
         I_scat = jnp.sum(_Si * (1 - jnp.exp(-tau_i)) \
@@ -373,29 +382,53 @@ class Photosphere:
         v_phot_circle = plt.Circle((0, 0), self.v_phot/c, ec='w',ls='--', fill=False, alpha=1)
         v_max_circle = plt.Circle((0, 0), self.v_max/c, ec='w', ls=':', fill=False, alpha=1)
 
-        p_list = np.linspace(0, self.v_max*self.t_d, 1000)
-        z_list = np.linspace(-self.v_max*self.t_d, self.v_max*self.t_d, 1000)
+        p_list = np.linspace(0, self.v_max*self.t_d, 200)
+        z_list = np.linspace(-self.v_max*self.t_d, self.v_max*self.t_d, 200)
+
         Z, P = np.meshgrid(z_list, p_list)
         R = calc_r(P, Z)
         V = R/self.t_d
+        # (x,y) coordinates; assume we're viewing along phi=PHI slice
         X = P*np.cos(PHI)
         Y = P*np.sin(PHI)
-
+        # needed to decide which optical depth to use, the one with equatorial composition or polar
         IS_POLAR = self.is_polar(X,Y,Z,R)
 
         TAU_GRID = np.zeros_like(R)
         SOURCE_FUNC_GRID = np.zeros_like(R)
+
         for line in self.line_list:
+            # I want to plot it for a single line at a time.
             if not jnp.isclose(line.wavelength, jnp.float64(line_wavelength), rtol=1e-4):
                 continue
-            TAU_GRID += self.tau(line, P, Z, R, V, IS_POLAR)
-            nu = c/line_wavelength
-            continuum = (2 * h * nu**3 / c**2) / (jnp.exp(h * nu / (k_B * self.continuum.temperature.value)) - 1)
-            ESC_PROB = np.where(IS_POLAR, line.sob_esc_prob_polar(V), line.sob_esc_prob_eq(V))
-            SOURCE_FUNC_GRID += self.S(nu, P, Z, R, V, ESC_PROB,
-                                       line.g_upper, line.g_lower, line.n_upper,
-                                       line.n_lower, line.velocity_grid, line.nu_0, continuum)
 
+            TAU_GRID += self.tau(line, P, Z, R, V, IS_POLAR)
+            ESC_PROB = np.where(IS_POLAR, line.sob_esc_prob_polar(V), line.sob_esc_prob_eq(V))
+            SOURCE_FUNC_GRID += self.S(line.nu_0, P, Z, R, V, ESC_PROB,
+                                       line.g_upper, line.g_lower, line.n_upper, line.n_lower,
+                                       line.velocity_grid, line.nu_0)
+            #def calc_source_term():
+            '''nu_max = (c/line_wavelength) / (1 - 0.5)
+            nu_min = (c/line_wavelength) / (1 + 0.5)
+            nu_grid = np.linspace(nu_min, nu_max, 200)
+            for nu in nu_grid:
+                # ratio of this frequency to transition rest frequency
+                delta = nu/line.nu_0
+                # calculate the location of the Sobolev resonance plane
+                z_plane = calc_z(p_list, self.t_d, delta)
+                z_indices = np.abs(z_list[:, None] - z_plane[None, :]).argmin(axis=0)
+                # for some reason I used to pass the escape probability for calculation of the source function.
+                
+                for i, j in enumerate(z_indices):
+                    r_res = calc_r(p_list[i], z_list[j])
+                    v_res = r_res/self.t_d
+                    SOURCE_FUNC_GRID[i, j] += self.S(nu, p_list[i], z_list[j], r_res, v_res, ESC_PROB[i,j],
+                                        line.g_upper, line.g_lower, line.n_upper,
+                                        line.n_lower, line.velocity_grid, line.nu_0)
+                # compute source function'''
+
+        SOURCE_FUNC_GRID *= (1-np.exp(-TAU_GRID))
+            #calc_source_term()
         img_tau = axes[0].imshow(TAU_GRID, extent=(-0.5, 0.5, 0, 0.5), #(z_min, zmax, p_min, p_max)
                         cmap='gnuplot', origin='lower')
         img_source_func = axes[1].imshow(SOURCE_FUNC_GRID, extent=(-0.5, 0.5, 0, 0.5), #(z_min, zmax, p_min, p_max)
@@ -412,14 +445,26 @@ class Photosphere:
         axes[0].add_artist(v_max_circle)
         axes[1].add_artist(v_max_circle2)
 
+        for ax in axes:
+            # I want to draw a horizontal line that marks the occulted region
+            # the line should start at the inner circle and terminate when it intersects the outer circle
+            # the intersection point is at
+            x_intersect = np.sqrt((self.v_max/c)**2 - (self.v_phot/c)**2)
+            # make it start on the left side of the circle instead of right
+            x_min = 0.5 - x_intersect
+            ax.axhline(y=self.v_phot/c, xmin=x_min, xmax=0.5, ls='--', c='w', lw=0.2)
+            #ax.text(x=-(self.v_phot + self.v_max)/(2*c), y=(self.v_phot)/(2*c), s='occulted', c='w',
+            #        rotation=45, va='center') #,ha='center'
         axes[0].set_title(r'Sobolev Optical Depth - $\tau$')
         axes[1].set_title(r"$S_{\nu}(1-e^{-\tau})$")
         for ax in axes:
-            ax.set_xlabel("z - Observer Distance [c]")
+            ax.set_xlabel("z - Observer Axis Coordinate [c]")
         axes[0].set_ylabel("p - Impact Parameter [c]")
         plt.tight_layout()
-        plt.suptitle(f"Epoch: $t= {(self.t_d * u.s).to('day').value:.2f}$ days")
-        plt.savefig("visualize_source_function.png", dpi=300)
+
+        epoch_days = (self.t_d * u.s).to('day').value
+        plt.suptitle(f"Epoch: $t= {epoch_days:.2f}$ days")
+        plt.savefig(f"visualize_source_function_epoch{epoch_days:.2f}.pdf", dpi=300)
         plt.show()
         
 
@@ -532,10 +577,9 @@ class Photosphere:
         return ~mask
 
 
-    def calc_spectrum(self, start_wav=2_350*u.AA, end_wav=24_000*u.AA, n_points=500):
+    def calc_spectrum(self, start_wav=2_350*u.AA, end_wav=24_000*u.AA, n_points=1000):
         """
-        I was thinking, if I pass v_phot and v_max here that can be used for a fitting routine
-        it can be used to update v_phot and v_max set in the Photosphere object
+        Calculates the spectrum and returns the wavelength grid, as well as F_\lambda
         """
 
         # It may happen that the user specified wavelength range actually does not include the bluest or reddest part of the line
@@ -553,7 +597,7 @@ class Photosphere:
         Fnu_list = []
 
         # pre-compute the continuum on a grid
-        B_nu_grid = self.continuum(nu_grid * u.Hz)
+        B_nu_grid = self.continuum(nu_grid * u.Hz) # for nebular spectrum: np.zeros_like(nu_grid) * u.Unit('erg / (cm2 s Hz sr)')#
 
         # I will have to convert to cgs units for consistency and then strip the units before calculating spectrum 
         Bnu_cgs_unit = B_nu_grid.cgs.unit

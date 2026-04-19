@@ -1,17 +1,99 @@
 from functools import lru_cache, partial
 from fractions import Fraction
+from collections import deque
+from io import StringIO
+from scipy.interpolate import interp1d
+
 import numpy as np
 import pandas as pd
 import re
+import os
 import subprocess
 import astropy.units as u
 import astropy.constants as const
+import matplotlib.pyplot as plt
 
+
+def tail(file_path, n):
+    """
+    Reads the last 'n' lines of file 'file_path' and returns it
+    in a single string.
+    """
+    with open(file_path, 'r') as f:
+        return ''.join(deque(f, maxlen=n))
+
+@lru_cache
+def get_collisional_ionization_rates_strontium(states, T_e):
+    """
+    Thermal electron-impact ionization rates provided by Connor Ballance from Distorted Wave - Configuration Average approach
+    for Sr II -> III
+    """
+    dir_path = './atomic_data/collisions/SrII_collisional_ionization/'
+    # the cross sections are configuration-resolved, not J-resolved. So I'll assume the same cross section
+    # for 4d 2D_{3/2} and 4d 2D_{5/2}, etc.
+
+    # the file names are "caxout.5s" etc. for "5s" configuration
+    cross_section_files = {f.split(".")[1]: f 
+                           for f in os.listdir(dir_path)
+                             if f.startswith("caxout")}
+    # ionization energy of Sr II in context of these calculations 
+    srII_IE = 10.93 * u.eV # NIST value is 11.03 iirc
+    T_e = T_e * u.K # assign unit to electron temperature
+    def get_cross_section_for_config(configuration):
+        # the cross sections are in the last 38 lines of the 
+        relevant_contents = tail(dir_path + cross_section_files[configuration], n=38).split("\n")
+        # these are in two parts
+        low_energy_subset = relevant_contents[1:15]
+        high_energy_subset = relevant_contents[19:-1] # last line is empty
+
+        # define a method that can extract numbers from these lines
+        def parse(line):
+            nums = re.findall(r"[0-9.]+(?:[DE][+-]?[0-9]+)?", line)
+            # nums → ['1.02', '1.1894D+01', '1.1022D+01', '7.913']
+            u, sgfit, sg = nums[0], nums[1], nums[2]
+            return float(u), float(sgfit.replace("D","E")), float(sg.replace("D","E"))
+        
+        # now parse them; the low energy and high energy have different formats
+        low_energy_df = pd.DataFrame([parse(line) for line in low_energy_subset],
+                                     columns=['E[IE]', 'sigma_fit', 'sigma'])
+        # E[IE] means energy in units of the ionization energy. So, 2.0 in this unit is 2.0 * 10.93 eV
+        # because in this table 10.93 eV is the ionization potential of Sr II (on NIST it's 11.03 eV but it's close)
+        high_energy_df = pd.DataFrame([parse(line) for line in high_energy_subset],
+                                      columns=['E[IE]', 'E[eV]', 'sigma'])
+        # 'sigma' is in Mega barns
+        # there are entries in low_energy_df that are also in high_energy_df
+        # i want to keep only the low energy ones.
+        high_energy_filtered = high_energy_df[~high_energy_df['E[IE]'].isin(low_energy_df['E[IE]'])]
+
+        cross_sections_df = pd.concat([low_energy_df, high_energy_filtered], ignore_index=True)
+
+        energy_grid = cross_sections_df['E[IE]'].to_numpy() * srII_IE
+        cross_section = cross_sections_df['sigma'].to_numpy() * u.Mbarn
+        return energy_grid, cross_section
+    
+    # in the nomenclature I've done for state names
+    configurations = [name.split(' ')[0] for name in states.names]
+    rate_matrix = np.zeros((len(states.all_names), len(states.all_names)))
+    i = states.all_names.index("Sr III")
+    for j in range(len(states.names)):
+        # energies in eV, cross section in Mbarn
+        energy_grid, cross_sections = get_cross_section_for_config(configurations[j])
+        # interpolate between values while integrating if needed; but I'm actually going to evaluate only at the points
+        # so this just to create a function mapping E -> sigma(E)
+        sigma = lambda E: interp1d(energy_grid.to('eV').value, cross_sections.to("Mbarn").value)(E) * u.Mbarn
+        v_to_E = lambda v: (const.m_e * v**2 / 2).to("eV") # speed to kinetic energy
+        electron_vel_distrib = lambda v: (const.m_e /(2*np.pi*const.k_B * T_e))**(3/2) * 4* np.pi * v**2 * np.exp(-const.m_e * v**2 /(2*const.k_B * T_e))
+        integrand = lambda v: electron_vel_distrib(v) * v * sigma(v_to_E(v))
+        # convert the energy grid to velocity grid
+        v_grid = np.sqrt(2*energy_grid/const.m_e)
+        rate = np.trapz(integrand(v_grid), v_grid).cgs.value
+        rate_matrix[i,j] = rate
+        #print(rate)
+    return rate_matrix
 
 # bad code by Aayush
-# NOTE: to be examined for mistakes
 @lru_cache
-def get_effective_strength_mulholland(states, T_e):
+def get_collision_rates_mulholland(states, T_e):
     path = './atomic_data/Mulholland_supplemental_files/srii_lpm_qub.adf04'
     # table has a convenient two-digit (j,i) index
     dat = pd.read_csv(path, sep='\s+', skiprows=27, skipfooter=28, index_col=[0,1], engine='python')
@@ -20,6 +102,7 @@ def get_effective_strength_mulholland(states, T_e):
     temp_cols = dat.columns[1:-1] # keep this var for easy access later
     temp_grid = temp_cols.str.replace('+', 'E+').str.replace('-','E-') \
                     .to_numpy(dtype=float) # table was formatted as 1.00+03 instead of 1.00+E03
+    # for a maxwellian temp distribution, \Upsilon_ij = \Upsilon_ji
     upsilon_ij_grid = lambda i, j: dat.loc[j,i][temp_cols].apply(lambda x: x.replace('+', 'E+').replace('-', 'E-')).to_numpy(dtype=float)
     # for a given temperature T
     upsilon_ij = lambda i, j: np.interp(T_e, temp_grid, upsilon_ij_grid(i, j))
@@ -40,6 +123,7 @@ def get_effective_strength_mulholland(states, T_e):
             # and the J values
             J = str(Fraction(m24_states.iloc[i]['Term Digits'].split('(')[-1][:-1]))
             full_names_m24.append(' '.join([config, term, J]))
+        
         ## now compute what the coefficients should be
         T = T_e * u.K
         g = lambda name: states.multiplicities[names_without_parity.index(name)]
@@ -54,8 +138,9 @@ def get_effective_strength_mulholland(states, T_e):
                 j = get_m24_idx(final) + 1
                 #print(f'{ii}, {jj}')
                 if jj > ii:
-                    print(f'Filling value for {ii}, {jj} [{init}->{final}]; {j}->{i}')
-                    #print(f'Found {upsilon_ij(i,j)} for (j,i) -> ({j},{i})')
+                    #print(f'Filling value for {ii}, {jj} [{init}->{final}]; {j}->{i}')
+                    #print(f'Found {upsilon_ij(i,j)} for (j,i) -> ({j},{i}) for T_e={T_e}')
+                    #exit()
                     del_E = E(final) - E(init) # should already be in eV
                     coeff_matrix[jj, ii] = 8.63E-6/(g(init)*T**0.5).value \
                                     * upsilon_ij(i, j) \
