@@ -17,12 +17,15 @@ import astropy.constants as consts
 import astropy.units as u
 import matplotlib.pyplot as plt
 import NLTE.collision_rates
+import NLTE.atomic_data_loader
+
 import numpy as np
 import pandas
 from astropy.modeling.physical_models import BlackBody
 from astropy.modeling.powerlaws import SmoothlyBrokenPowerLaw1D
 from scipy.integrate import quad, solve_ivp
 from scipy.interpolate import interp1d
+from collections import namedtuple
 
 warnings.filterwarnings(
     "ignore",
@@ -35,6 +38,10 @@ warnings.filterwarnings(
     category=RuntimeWarning,
 )
 
+_ROMAN = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7}
+Stage = namedtuple("Stage", "name indices resolved")   # indices: np.ndarray of matrix rows/cols
+
+
 #################### Hyperparameters: Included atomic levels and physical parameters ####################
 
 # TODO: handle fine structure level splitting properly. For now, we just assume equal splitting
@@ -44,7 +51,8 @@ class States:
     names : np.array = field(default_factory=lambda: ["11S", "23S", "21S", "23P", "21P", "33S", "31S", "33P", "33D", "31D", "31P"])#, "41S", "41P", "41D", "41F", "43s", "43P", "43D", "43F"])
     multiplicities : np.array = field(default_factory=lambda: np.array([1, 3, 1, 9, 3, 3, 1, 9, 15, 5, 3]))
     energies : np.array = np.array([0.00, 19.819614525, 20.615774823, 20.96408688908, 21.2180227112, 22.718466419, 22.920317359, 23.00707314571, 23.07365070854, 23.07407479777, 23.08701852960]) * u.eV
-    ionization_species : np.array = field(default_factory=lambda: ["HeII", "HeIII"])
+    ionization_species : np.array = field(default_factory=lambda: ["He II", "He III"])
+    primary_species: str = field(default_factory=lambda: "He I")
 
     def __post_init__(self):
         self.all_names = self.names + self.ionization_species
@@ -67,7 +75,7 @@ class States:
         self.energies = np.append(self.energies, energy)
     
     def get_fancy_names(self):
-        return {name: f"$1s{name[0:-2]}{name[-1].lower()}^{name[-2]}{name[-1]}$" for name in self.names} | {"HeII": "$He^{+}$", "HeIII": "$He^{2+}$"}
+        return {name: f"$1s{name[0:-2]}{name[-1].lower()}^{name[-2]}{name[-1]}$" for name in self.names} | {"He II": "$He^{+}$", "He III": "$He^{2+}$"}
     
     def texify_names(self):
         # for the bound states
@@ -104,6 +112,19 @@ class States:
         states = nist_table.groupby("name").agg({"Level (eV)": "min", "n": "min", "g" : "sum"}).sort_values("Level (eV)")
         selected_states = states[filter(states)]
         return States(list(selected_states.index.values), selected_states["g"].values, selected_states["Level (eV)"].values * u.eV)
+
+def ion_ladder(states):
+    """
+    Ordered ion stages of this model atom (by ionization degree), from the States layout
+    (all_names = resolved bound levels [0:n] then lumped ionization_species [n:]).  The resolved
+    (primary) stage occupies indices 0..n-1; each lumped ion occupies a single index.
+    """
+    n = len(states.names)
+    stages = [Stage(states.primary_species, np.arange(n), True)]
+    stages += [Stage(name, np.array([n + k]), False)
+               for k, name in enumerate(states.ionization_species)]
+    return sorted(stages, key=lambda s: _ROMAN[s.name.split()[1]])
+
 
 @dataclass
 class MultiBrokenPowerLawProfile:
@@ -462,14 +483,15 @@ class NLTESolver:
 
 # Handles state -> state transitions due to electron collisions
 class CollisionProcess:
-    def __init__(self, states, environment):
+    def __init__(self, states, environment, C_matrix=None):
         self.states = states
         self.environment = environment
-        self.collision_rates = self.get_collision_rates() # NOTE: deprecated
+        #self.collision_rates = self.get_collision_rates() # NOTE: deprecated
         self.name = "Collision"
+        self.C_matrix = C_matrix
         
     # NOTE: deprecated
-    def get_collision_rates(self):
+    '''def get_collision_rates(self):
         gamma_table, temperatures = NLTE.collision_rates.get_effective_collision_strengths_table_Kington(tuple(self.states.names))
         gamma = interp1d(temperatures, gamma_table, bounds_error=True)(self.environment.T_electrons) 
         E_diff = self.states.energies[:,np.newaxis] - self.states.energies[None,:]
@@ -480,17 +502,20 @@ class CollisionProcess:
     def get_transition_rate_matrix_Kingston(self):
         coeff_mat = np.zeros((len(self.states.all_names),len(self.states.all_names)))
         coeff_mat[:len(self.states.names), :len(self.states.names)] = self.collision_rates
-        return coeff_mat*self.environment.n_e 
+        return coeff_mat*self.environment.n_e '''
     
     def get_transition_rate_matrix(self):
-        # different tables for helium and strontium
-        #print("-----\nGetting collisionr ates", self.states.ionization_species)
-        if sum('He' in s for s in self.states.ionization_species) > 0:
+        if self.C_matrix is not None:
+            M = np.zeros((len(self.states.all_names), len(self.states.all_names)))
+            M[:len(self.states.names), :len(self.states.names)] = self.C_matrix
+            return self.environment.n_e * M
+        elif sum('He' in s for s in self.states.ionization_species) > 0:
             return NLTE.collision_rates.get_collision_rates_Ralchenko(self.states, self.environment.T_electrons)*self.environment.n_e
-        else: # for strontium
+        elif 'Sr' in self.states.primary_species.split(" ")[0]: # for strontium
             return NLTE.collision_rates.get_collision_rates_mulholland(self.states, self.environment.T_electrons)*self.environment.n_e \
                     + NLTE.collision_rates.get_collisional_ionization_rates_strontium(self.states, self.environment.T_electrons)*self.environment.n_e
-    
+        else:
+            raise Exception(f"AAYUSH DOESN'T KNOW HOW TO HANDLE {self.states.primary_species} collision rates")
 # Handles state -> state transitions due to radiative processes (spontaneous emission, stimulated emission and absorption)
 class RadiativeProcess:
     def __init__(self, states, environment):
@@ -501,17 +526,16 @@ class RadiativeProcess:
 
     # calculates the naural decay, arbsorbtion rate and stimulated emission rate
     def get_einstein_rates(self):
-        
-        #print("The states are", self.states.names)
-        
-        if 'HeII' in self.states.all_names:
+        if 'He II' in self.states.all_names:
             A = get_A_rates_He(tuple(self.states.names)) * u.s**-1
+            #print(A)
         else:
-            A = get_A_rates(tuple(self.states.names)) * u.s**-1
+            A = NLTE.atomic_data_loader.get_A_rates(
+                                self.states.primary_species,
+                                self.states.names) \
+                                    * u.s**-1
+            #A = get_A_rates(tuple(self.states.names)) * u.s**-1
         E_diff = self.states.energies - self.states.energies[:,np.newaxis]
-        
-        #print("The multiplicities are:", self.states.multiplicities)
-        #print("Energies:", self.states.energies)
         nu = np.maximum(np.abs(E_diff.to(u.Hz, equivalencies=u.spectral())), 1 * u.Hz)
         F_nu = (2 * consts.h * nu**3) / consts.c**2
         B_stimulation = A / F_nu
@@ -527,12 +551,38 @@ class RadiativeProcess:
         coeff_mat[:len(self.states.names), :len(self.states.names)] = self.A + self.arbsorbtion_rate + self.stimulated_emission_rate
         return coeff_mat
     
+def _place_ionization(M, lo, up, rate):
+    """Ionization lo->up, M[to,from].  Resolved SOURCE (X II->X III): `rate` is per bound level and
+    each ionizes at it (total = rate . n(X II), no overcount).  Resolved TARGET (X I->X II): scalar
+    `rate` is the total, deposited in the ground level (no n_levels overcount); pass an array to
+    distribute."""
+    if lo.resolved:
+        M[up.indices[0], lo.indices] += rate
+    elif up.resolved:
+        M[up.indices[0], lo.indices[0]] += rate if np.ndim(rate) == 0 else 0
+        if np.ndim(rate) != 0:
+            M[up.indices, lo.indices[0]] += rate
+    else:
+        M[up.indices[0], lo.indices[0]] += rate
+
+def _place_recombination(M, up, lo, coeff):
+    """Recombination up->lo, M[to,from].  Resolved TARGET (X III->X II) takes a per-level array;
+    lumped target takes a scalar."""
+    if lo.resolved:
+        M[lo.indices, up.indices[0]] += coeff
+    elif up.resolved:
+        M[lo.indices[0], up.indices] += coeff
+    else:
+        M[lo.indices[0], up.indices[0]] += coeff
+
+
 # Handles state -> state transitions due to photoionization
 class PhotoionizationProcess:
-    def __init__(self, states, environment):
+    def __init__(self, states, environment, ionization_rates=None):
         self.states = states
         self.environment = environment
-        if 'HeII' in self.states.ionization_species:
+        self.ionization_rates = ionization_rates
+        if 'He II' in self.states.ionization_species:
             self.ionization_rates = get_ionization_rates(states, environment.spectrum)
         elif "Sr III" in self.states.ionization_species:
             self.ionization_rates = get_ionization_rates_strontium(states, environment.spectrum)
@@ -540,18 +590,25 @@ class PhotoionizationProcess:
         
     def get_transition_rate_matrix(self):
         coeff_mat = np.zeros((len(self.states.all_names),len(self.states.all_names)))
-        if 'HeII' in self.states.ionization_species:
-            coeff_mat[self.states.all_names.index("HeII"), :len(self.states.names)] = self.ionization_rates
+        #if 'He II' in self.states.ionization_species:
+        #    coeff_mat[self.states.all_names.index("He II"), :len(self.states.names)] = self.ionization_rates
+        #else:
+        ladder = ion_ladder(self.states)
+        k = next(i for i, s in enumerate(ladder) if s.resolved)
+        if k + 1 < len(ladder):
+            _place_ionization(coeff_mat, ladder[k], ladder[k+1], self.ionization_rates)
         else:
-            # Sr II -> III photoionization
-            coeff_mat[self.states.all_names.index("Sr III"), :len(self.states.names)] = self.ionization_rates
-            #coeff_mat[:len(self.states.names), self.states.all_names.index("Sr I")] = 1e6
+            raise Exception(f"Cannot assign photoionization rates for {ladder[k]}."
+                            + "There's no higher ionization above it included")
+        # test artificial Sr I -> II photoionization
+        #coeff_mat[:len(self.states.names), self.states.all_names.index("Sr I")] = 1e6
         return coeff_mat
         
 class RecombinationProcess:
-    def __init__(self, states, environment):
+    def __init__(self, states, environment, coeffs:dict = None):
         self.states = states
         self.environment = environment
+        self.coeffs = coeffs
         self.alphaHeII = get_HeII_recombination_funcs(tuple(states.names))
         self.alphaHeIII = get_HeIII_recombination_func()
         self.alphaHeII_tot = get_total_HeII_recombination_coeff()
@@ -581,41 +638,65 @@ class RecombinationProcess:
         return coeff_mat
 
     def get_transition_rate_matrix(self):
+        coeff_mat = np.zeros((len(self.states.all_names),len(self.states.all_names)))
         if 'Sr I' in self.states.ionization_species:
             return self.get_rate_matrix_Sr()
-        coeff_mat = np.zeros((len(self.states.all_names),len(self.states.all_names)))
-        T = self.environment.T_electrons
-        for name, func in self.alphaHeII.items():
-            coeff_mat[self.states.all_names.index(name), self.states.all_names.index("HeII")] = func(np.log10(T)) * self.environment.n_e
-        coeff_mat[self.states.all_names.index("HeII"), self.states.all_names.index("HeIII")] = self.alphaHeIII(np.log10(T)) * self.environment.n_e
-        return coeff_mat
-    
+        if self.states.primary_species == 'He I':
+            T = self.environment.T_electrons
+            for name, func in self.alphaHeII.items():
+                coeff_mat[self.states.all_names.index(name), self.states.all_names.index("He II")] = func(np.log10(T)) * self.environment.n_e
+            coeff_mat[self.states.all_names.index("He II"), self.states.all_names.index("He III")] = self.alphaHeIII(np.log10(T)) * self.environment.n_e
+            return coeff_mat
+        else:
+            n_e, logT = self.environment.n_e, np.log10(self.environment.T_electrons)
+            ladder = ion_ladder(self.states)
+            for up, lo in zip(ladder[1:], ladder[:-1]):
+                alpha_i = self.coeffs.get((up.name, lo.name))
+                if alpha_i is None:
+                    raise Exception(f"Error: no suitable recombination coeff for {up.name} -> {lo.name}")
+                else:
+                    alpha = alpha_i(logT)
+                    _place_recombination(coeff_mat, up, lo, n_e * alpha)
+            return coeff_mat
+
 class HotElectronIonizationProcess:
-    def __init__(self, states, environment):
+    def __init__(self, states, environment, work_per_ion:dict = None):
         self.states = states
         self.environment = environment
-        if 'HeII' in states.ionization_species:
-            self.w = [593, 3076] # work per ionization in eV for HeII and HeIII respectively
-        else:
-            # assume strontium, values as per Tarumi+23
-            self.w = np.array([124, 272, 444, 608, 822])
         self.name = "Non-thermal electrons"
+        # if user hasn't passed anything, use config defaults
+        if work_per_ion is None: 
+            element_name = states.primary_species.split(" ")[0]
+            self.work_per_ion = NLTE.atomic_data_loader.ATOMIC_DATA_CONFIG[element_name]['work_per_ion']
+        else:
+            self.work_per_ion = work_per_ion
+
         
     def get_transition_rate_matrix(self):
         coeff_mat = np.zeros((len(self.states.all_names),len(self.states.all_names)))
-        all_names = self.states.all_names
-        # TODO: fix back
-        if 'HeII' in self.states.ionization_species:
-            coeff_mat[all_names.index("HeII"), :len(self.states.names)] = self.environment.q_dot / self.w[0] 
-            # coeff_mat[names.index("HeII"), names.index("11S")] = self.environment.q_dot / self.w[0]
-            coeff_mat[all_names.index("HeIII"), all_names.index("HeII")] = self.environment.q_dot / self.w[1]
-        else:
+        #all_names = self.states.all_names
+        ladder = ion_ladder(self.states)
+        for lo, up in zip(ladder[:-1], ladder[1:]):
+            # get the work function of the parent ion (e.g. Sr I)
+            w_i = self.work_per_ion.get(lo.name)
+            if w_i is not None:
+                _place_ionization(coeff_mat, lo, up, self.environment.q_dot / w_i)
+            else:
+                raise Exception(f"Couldn't find a work per ion for {lo.name} -> {up.name}")
+        return coeff_mat
+        '''if self.w is None:
+            if 'He II' in self.states.ionization_species:
+                coeff_mat[all_names.index("He II"), :len(self.states.names)] = self.environment.q_dot / self.w[0] 
+                # coeff_mat[names.index("HeII"), names.index("11S")] = self.environment.q_dot / self.w[0]
+                coeff_mat[all_names.index("He III"), all_names.index("He II")] = self.environment.q_dot / self.w[1]
+        '''
+        '''else:
             # from Sr I to all bound states of Sr II
             coeff_mat[ :len(self.states.names), all_names.index('Sr I')] = self.environment.q_dot / self.w[0] 
             coeff_mat[all_names.index("Sr III"), :len(self.states.names)] = self.environment.q_dot / self.w[1]
             coeff_mat[all_names.index("Sr IV"), all_names.index("Sr III")] = self.environment.q_dot / self.w[2]
             coeff_mat[all_names.index("Sr V"), all_names.index("Sr IV")] = self.environment.q_dot / self.w[3]
-        return np.array(coeff_mat)
+        return np.array(coeff_mat)'''
 
     
 @lru_cache
