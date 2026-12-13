@@ -14,12 +14,12 @@ from pathos.helpers.mp_helper import starargs
 from pathos.multiprocessing import ProcessingPool
 
 import NLTE.NLTE_model
-from line_formation_screwed import LineTransition, Photosphere
+from line_formation import LineTransition, Photosphere
 from NLTE.NLTE_model import (CollisionProcess, Environment,
                              HotElectronIonizationProcess, NLTESolver,
                              PhotoionizationProcess, RadiativeProcess,
                              RecombinationProcess, States, MultiBrokenPowerLawProfile)
-from strontium_model import get_line_transition_data  # , display_time_solution
+from misc import get_line_transition_data  # , display_time_solution
 
 mp.set_start_method('spawn', force=True)
 
@@ -61,9 +61,8 @@ v_outs = [0.5, 0.5, 0.5, 0.5, 0.5]#[0.45, 0.425, 0.38, 0.3, 0.3]
 v_phots = np.array([0.245, 0.24, 0.21, 0.175, 0.15]) + 0.05
 
 
-# mass fraction of helium in the polar ejecta.
-mass_fractions_polar = np.array([0.6, 0.06, 0.01, 0.01, 0.01])#np.array([0.2, 0.06, 0.02, 0.02, 0.03])
-
+# mass fraction of helium in the polar ejecta (v2_A140 best-fit X_He)
+mass_fractions_polar = np.array([0.47, 0.075, 0.0092, 0.0082, 0.014])
 # this one is currently irrelevant
 #mass_fractions_eq = [1.0 ,0.5, 0.0003, 0.30, 1.]
 
@@ -142,7 +141,7 @@ wavelength_grid = np.linspace(3250, 23000, 10_000) * u.AA
 mp.context._force_start_method('spawn')
 if __name__ == "__main__":
     for i, (epoch, T_elec) in enumerate(T_elec_epochs.items()):
-        T_elec -= 200
+        #T_elec -= 200
         #if epoch != 2.42: continue
         if epoch == 1.17:
             spec_ep = salt_spec
@@ -240,15 +239,17 @@ if __name__ == "__main__":
         line_transition_objects_total = []
         line_transition_objects = []
         #if True:
+        print("Photospheric optical depths at t=",epoch, "for X_He", mass_fractions_polar[i])
         for j, line_wavelength in enumerate(resonance_wavelengths[0]):
+            print(str(line_wavelength.to("nm").value) + " nm: tau_phot = ", tau_shells_polar[0,j])
             # ignore forbidden lines that are too weak and will not be visible
             if line_wavelength.to("nm").value > 2_000 or line_wavelength.to("nm").value < 300 \
                                 or tau_shells_polar[0,j] <= 1e-8: continue
-            if np.isclose(line_wavelength.to("nm").value, 1083.3, rtol=1e-3):
+            '''if np.isclose(line_wavelength.to("nm").value, 1083.3, rtol=1e-3):
                 idx_phot = np.argmin(np.abs(np.array(v_shells) - v_phots[i]))
                 tau_1083_phot = tau_shells_polar[idx_phot,j]
                 print("The optical depth of the 1083.3 nm line at t=", epoch, "is ", tau_1083_phot)
-            #print("Escape probability for", line_wavelength.to("nm").value, "is", escape_probs[:,j])
+            '''#print("Escape probability for", line_wavelength.to("nm").value, "is", escape_probs[:,j])
             line_transition = LineTransition(
                                     (line_wavelength).to("cm").value,
                                     tau_shells_polar[:,j],#1e-12*np.ones_like(tau_shells_polar[:,j]),#, # equatorial ejecta #
@@ -262,7 +263,6 @@ if __name__ == "__main__":
                                     n_lower_grid_polar[:,j]
                             )
             line_transition_objects.append(line_transition)
-        
         polar_opening_angle = np.pi/3
         observer_inclination_angle: float = np.pi/8#np.deg2rad(22)
         # And a `Photosphere` object

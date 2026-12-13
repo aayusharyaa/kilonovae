@@ -32,8 +32,8 @@ import util.utils as utils
 NUM_CORES = mp.cpu_count()
 
 ATOMIC_MASS = 88 # of strontium
-# truncate all data above this level (for now)
-MAX_ENERGY_LEVEL = 25_000.0 # cm-1, corresponds to 400 nm from ground state.
+# Include all 24 bound states of Sr II from Mulholland et al. (2024) (up to 7d at 74,643 cm^-1)
+MAX_ENERGY_LEVEL = 75_000.0 # cm-1
 
 # other than Sr II
 ionization_stages_names = ['Sr I', 'Sr III', 'Sr IV', 'Sr V']
@@ -97,40 +97,7 @@ def get_names(levels_df: pd.DataFrame) -> list:
     return (configs + ' ' +  levels_df['Term'] + ' ' + levels_df['J']).tolist()
 
 
-def get_line_transition_data(tau_matrix, beta_matrix, states, level_occupancy):
-    """
-    Takes the N x N tau matrix returned by the methods in NLTE_model.py, and gives a list of optical depths
-        (and corresponding line wavelengths)
-    This is later used in spectrum calculation.
-    """
-    optical_depths = []
-    line_wavelengths = []
-    g_upper = []
-    g_lower = []
-    n_upper = []
-    n_lower = []
-    escape_probs = []
-    normalized_occupancy = np.array(level_occupancy[:len(states.names)])
-    normalized_occupancy /= normalized_occupancy.sum()
-    #print("SHAPE OF THE TAU MATRIX", tau_matrix.shape)
-    for i in range(tau_matrix.shape[0]):
-        for j in range(tau_matrix.shape[0]):
-            if i <= j: continue
-            optical_depths.append(tau_matrix[i,j])
-            escape_probs.append(beta_matrix[i,j])
-            line_wavelengths.append(np.abs(states.energies[i] - states.energies[j]) \
-                                        .to('AA',equivalencies=u.spectral()))
-            if states.energies[i] > states.energies[j]:
-                g_upper.append(states.multiplicities[i])
-                g_lower.append(states.multiplicities[j])
-                n_upper.append(normalized_occupancy[i])
-                n_lower.append(normalized_occupancy[j])
-            else:
-                g_upper.append(states.multiplicities[j])
-                g_lower.append(states.multiplicities[i])
-                n_upper.append(normalized_occupancy[j])
-                n_lower.append(normalized_occupancy[i])
-    return optical_depths, escape_probs, line_wavelengths, g_upper, g_lower, n_upper, n_lower
+from misc import get_line_transition_data
 
 
 def load_strontium_levels(ion_stage='Sr II', MAX_ENERGY_LEVEL=None) -> pd.DataFrame:
@@ -157,6 +124,7 @@ def get_strontium_states(species):
                     multiplicities=levels['g'].to_numpy(),
                     energies=level_energies.to(u.eV, equivalencies=u.spectral()),
                     # for now, ...
+                    primary_species='Sr II',
                     ionization_species=ionization_stages_names,
                 )
     return states_instance
@@ -208,7 +176,9 @@ def compute_tau_LTE(v_line, epoch, T_phot, mass_fraction, v_phot, ne_profile):
     sr_ion_energies = np.array([5.70, 11.03, 42.88, 56.28]) * u.eV
     lte_ionizations = atomic_utils.compute_LTE_ionizations(env.n_e, env.T_phot, sr_ion_energies, ion_states, sr_partition_funcs(T_phot))
     # what fraction of it is Sr II?
-    srII_frac = lte_ionizations[1]#/np.sum(lte_ionizations)
+    srII_frac = lte_ionizations[
+                        ion_states.index(SrII_states.primary_species)
+                        ]#/np.sum(lte_ionizations)
     #if np.isclose(v_line, v_phot):
     #print(f"LTE Sr II frac at v_line={v_line} (t={epoch} days: ", srII_frac)
     #print("SrII_frac", srII_frac, 'at v=',v_line,'n_e', env.n_e, 'T_phot', env.T_phot)
@@ -267,7 +237,7 @@ if __name__ == "__main__":
         #v_outs = [0.50, 0.42, 0.4, 0.35, 0.28, 0.26]
         v_outs =  0.50*np.ones_like(v_phots)#[0.50, 0.5, 0.5, 0.38, 0.33, 0.3]#
         #v_phots = [0.26, 0.24, 0.22, 0.18, 0.16]#[0.236, 0.19, 0.18, 0.162]#[0.2, 0.13, 0.12, 0.11]
-        mass_fractions = np.array([0.001, 0.001, 0.0005, 0.005, 0.015, 0.025])#
+        mass_fractions = np.array([0.0006, 0.0006, 0.0003, 0.003, 0.008, 0.02]) # v2_A140 best-fit X_Sr
         lte_mass_fractions = [0.002, 0.002, 0.0001, 0.0005, 0.001, 0.0015]
         #misc.plot_ionization_temporal(np.array([4400, 3200, 2900, 2800]), np.array([1.43, 2.42, 3.41, 4.40]),
         #                       np.array(v_phots))
@@ -488,8 +458,9 @@ if __name__ == "__main__":
                 line_transition_objects = []
 
                 for j, line_wavelength in enumerate(resonance_wavelengths[0]):
-                    # ignore forbidden lines that are too weak and will not be visible
-                    if line_wavelength.to("nm").value > 2_000: continue
+                    # ignore lines outside optical/NIR range or too optically thin to affect the spectrum
+                    if line_wavelength.to("nm").value > 2_000 or line_wavelength.to("nm").value < 200 \
+                                        or np.max(tau_shells[:,j]) <= 1e-4: continue
 
                     def W(r, r_min):
                         """
@@ -564,7 +535,7 @@ if __name__ == "__main__":
                                     n_lower_lte[:,j]
                                 )
                         for j, wavelength in enumerate(resonance_wavelengths_lte[0])
-                            if wavelength.to('nm').value < 2_000
+                            if 200 < wavelength.to('nm').value < 2_000 and np.max(tau_lte[:, j]) > 1e-4
                 ]
                 #print(resonance_wavelengths)
                 #print(lte_transition_objects)

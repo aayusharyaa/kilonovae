@@ -15,7 +15,7 @@ from astropy.modeling.powerlaws import SmoothlyBrokenPowerLaw1D
 # a helper function to pretty display floats like 1.4e3 as "1.4 \times 10^4"
 scientific_notation = lambda num: r"{:.2f} \times 10^{}".format(num / 10**int(np.log10(num)), int(np.log10(num)))
 
-
+# TODO: Delete some crap that shouldn't be here
 M_ejecta = 0.04
 atomic_mass = 88
 
@@ -25,6 +25,48 @@ broken_p_law = lambda a1, a2, amplitude=1e7, v_break=0.2, delta=0.01: SmoothlyBr
                                   alpha_2 = a2,
                                   delta=delta
                                  )
+
+
+#def compute_tau_grid():
+    
+
+def get_line_transition_data(tau_matrix, beta_matrix, states, level_occupancy):
+    """
+    Takes the N x N tau matrix returned by the methods in NLTE_model.py, and gives a list of optical depths
+        (and corresponding line wavelengths)
+    This is later used in spectrum calculation.
+    """
+    optical_depths = []
+    line_wavelengths = []
+    g_upper = []
+    g_lower = []
+    n_upper = []
+    n_lower = []
+    escape_probs = []
+    normalized_occupancy = np.array(level_occupancy[:len(states.names)])
+    normalized_occupancy /= normalized_occupancy.sum()
+    #print("SHAPE OF THE TAU MATRIX", tau_matrix.shape)
+    for i in range(tau_matrix.shape[0]):
+        for j in range(tau_matrix.shape[0]):
+            if i <= j: continue
+            dE = np.abs(states.energies[i] - states.energies[j])
+            if np.isclose(dE.value, 0.0): continue
+            optical_depths.append(tau_matrix[i,j])
+            escape_probs.append(beta_matrix[i,j])
+            line_wavelengths.append(dE.to('AA', equivalencies=u.spectral()).value)
+            if states.energies[i] > states.energies[j]:
+                g_upper.append(states.multiplicities[i])
+                g_lower.append(states.multiplicities[j])
+                n_upper.append(normalized_occupancy[i])
+                n_lower.append(normalized_occupancy[j])
+            else:
+                g_upper.append(states.multiplicities[j])
+                g_lower.append(states.multiplicities[i])
+                n_upper.append(normalized_occupancy[j])
+                n_lower.append(normalized_occupancy[i])
+    line_wavelengths = np.array(line_wavelengths) * u.AA
+    return optical_depths, np.array(escape_probs), line_wavelengths, g_upper, g_lower, n_upper, n_lower
+
 
 #my_n_e_profile = lambda line_velocity, t_d: broken_p_law(3,10, v_break=0.23, amplitude=5e6)(line_velocity) / t_d**3
 #n_e = lambda line_velocity, t_d, p=5, ve=0.284: (1.5e8*t_d**-3) * (line_velocity/ve)**-p
