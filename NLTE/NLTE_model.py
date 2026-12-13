@@ -239,11 +239,13 @@ class Environment:
         if self.T_electrons is None: # if not set as anything, let radiation temperature = electron tempearture
             self.T_electrons = self.T_phot
         # commenting out the dopler shift reproduce Tarumi's results
-        self.T_phot = self.T_phot/((1 + delta_v)/np.sqrt(1 - delta_v**2))# Doppler shifted temperature
-        self.T_electrons = self.T_electrons/((1+delta_v)/np.sqrt(1 - delta_v**2))
+        #self.T_phot = self.T_phot#/((1 + delta_v)/np.sqrt(1 - delta_v**2))
+        self.T_electrons = self.T_electrons/((1+delta_v)/np.sqrt(1 - delta_v**2)) # Doppler shifted temperature
         # calculate W: geometric dilution factor
-        if self.line_velocity <= self.photosphere_velocity: # a safety check
-            W=0.5 # NOTE: W is not defined behind the photosphere. 
+        if np.isclose(self.line_velocity, self.photosphere_velocity):
+            W = 0.5 # at the photosphere: half the sky is photosphere (W_rel -> 0.5 as v -> v_phot)
+        elif self.line_velocity < self.photosphere_velocity: # a safety check
+            W=1 # NOTE: W is not defined behind the photosphere. 
             # Therefore, any calculation of the radiation field or level populations behind the photosphere should be ignored 
             # in practice, this doesn't affect any spectrum calculations as long as v_phot is appropriately defined.
         else:
@@ -260,7 +262,7 @@ class Environment:
         self.density_profile = self.normalize_density(base_profile,  self.mean_mass_number)
         self.species_density_profile = self.normalize_density(base_profile, self.atomic_mass)
         # normalize the electron density profile
-        # adjust the radial structure of number of free electrons per atom; such that it starts at 2, and increases to 4.
+        # adjust the radial structure of number of free electrons per atom; such that it starts at 2, and increases to 3.
         self.f_e *= (1 + 0.5*(self.line_velocity - self.photosphere_velocity)/(self.maximum_velocity - self.photosphere_velocity))
         # electron density
         self.n_e = self.f_e * self.r_process_density(self.line_velocity) * self.t_d**-3
@@ -286,10 +288,11 @@ class Environment:
         #t_gamma = 1.3*(self.M_ejecta/0.05)**(1/2) * (self.maximum_velocity/0.1)**-1
         # the total thermalization efficiency = electrons + gamma rays
         f_therm = lambda t: 0.2 * (1 + t/self.t_e)**-1.5 #+ 0.5 * (1 - np.exp(-t_gamma**2/t**2))
-        # Compute the radioactive per particle heating rate
+        # Compute the radioactive per particle heating rate using <A> = 140 (r-process mean mass number)
         self.q_dot = ((self.eps_10 * 10**10 * u.erg/u.s/u.g)
-                         * self.mean_mass_number * u.u).to("eV/s").value \
+                         * self.mean_mass_rprocess * u.u).to("eV/s").value \
                         * f_therm(self.t_d) # Thermalization efficiency of the particles
+        # (q_dot = 1 eV/s per ion, as in Tarumi+23 / Sneppen+24c, was a test; see NLTE-Helium/ for that version)
         #print("Value of q_dot at 1 day:", self.q_dot)
         #self.q_dot = 1
         self.q_dot *= self.t_d**-1.3
@@ -341,31 +344,19 @@ def estimate_tau(env, states, y, A, mode='non-LTE', srII_fraction=None):
     return tau
 
 
-def estimate_LTE_tau(environment, states, level_pops, srII_fraction, radiative_process, relaxation_steps=10):
-    # what fraction of it is Sr II? i.e. Sr II populations compared to Sr I, II, III, IV, V combined;
-    # estimated beforehand
-    # save the original rates
-    A = radiative_process.A 
-    #absorption_rate = radiative_process.arbsorbtion_rate
-    #stimulated_emission_rate = radiative_process.stimulated_emission_rate
+def estimate_LTE_tau(environment, states, level_pops, srII_fraction, radiative_process):
+    """
+    Sobolev optical depths and escape probabilities for fixed (LTE) level populations.
 
-    # now calculate tau along with escape probability correction.
-    tau_prev = None
-    beta = 1
-    # perform a few relaxation steps to get the correct sobolev depth
-    for _ in range(relaxation_steps):
-        tau = estimate_tau(environment, states, level_pops, radiative_process.A, 
-                                srII_fraction=srII_fraction,mode='LTE')
-        if tau_prev is None:
-            tau_prev = tau
-        tau = (tau + tau_prev)/2
-        tau_prev = tau
-        beta = np.array((1-np.exp(-tau)) / tau)
-        # due to "self-absorption", the effective transition rates are \beta times the true atomic rates
-        radiative_process.A = A * beta
-        #radiative_process.absorption_rate = absorption_rate * beta
-        #radiative_process.stimulated_emission_rate = stimulated_emission_rate * beta
+    The populations do not depend on the escape probability here, so no iteration is
+    needed. The Sobolev optical depth always uses the bare Einstein A-values: the escape
+    probability reduces the effective radiative *rates* in the rate equations, never tau.
+    """
+    tau = estimate_tau(environment, states, level_pops, radiative_process.A,
+                       mode='LTE', srII_fraction=srII_fraction)
+    beta = (1 - np.exp(-tau)) / tau
     return tau, beta
+
 
 # Solves the NLTE equations for the given environment and states
 # The solver uses the sobolev depth method to solve the NLTE equations
@@ -376,47 +367,38 @@ def estimate_LTE_tau(environment, states, level_pops, srII_fraction, radiative_p
 def solve_NLTE_sob(environment, states, nlte_solver, relaxation_steps = 10): 
     get_process = lambda solver, process: [p for p in solver.processes if isinstance(p, process)][0]
     radiative_process = get_process(nlte_solver, RadiativeProcess)
-    # save the original rates
-    A = radiative_process.A 
-    absorption_rate = radiative_process.arbsorbtion_rate
-    stimulated_emission_rate = radiative_process.stimulated_emission_rate
-
+    n_bound = len(states.names) # number of bound states of primary ion included
     tau_prev = None
-    beta = 1 # beta is always <= 1
+    beta = np.ones((n_bound, n_bound)) # beta is always <= 1
     # perform a few relaxation steps to get the correct sobolev depth
 
     for _ in range(relaxation_steps):
-        y = nlte_solver.solve_steady_state()#(1e6)
+        y = nlte_solver.solve_steady_state()
         tau = estimate_tau(environment, states, y, radiative_process.A)
-        if np.any(np.isnan(tau)):
-            print("Optical depth is NaN! at", _)
-            print(tau)
-            #print("For level populations", y)
-            #exit()
         if tau_prev is None:
             tau_prev = tau
         tau = (tau + tau_prev)/2
-        #tau_all.append(tau)
         tau_prev = tau
-        beta = np.array((1-np.exp(-tau)) / tau)#np.minimum(beta, )
-        # due to "self-absorption", the effective transition rates are \beta times the true atomic rates
-        radiative_process.A = A * beta
-        radiative_process.absorption_rate = absorption_rate * beta
-        radiative_process.stimulated_emission_rate = stimulated_emission_rate * beta
+        beta = np.array((1-np.exp(-tau)) / tau)
+        radiative_process.beta = beta
+    # final occupancy of all levels and ionization stages
+    occupancy_all = nlte_solver.solve_steady_state() #solve(1e6)            
+    return occupancy_all, tau, beta
 
-    # to see what these look like while steady-state solution is reached
-    occupancy_all = nlte_solver.solve_steady_state() #solve(1e6)
-    '''tau_all_timesteps = np.array([
-                            estimate_tau(
-                                environment, states,
-                                occupancy_all[:,i:i+1][:,0],
-                                radiative_process.A)
-                            # for each time step while solving.
-                            for i in range(len(t))])
-    '''
-            
-    return occupancy_all, tau, beta #tau_all_timesteps, line_luminosities#, nlte_solver
 
+
+def steady_state_lin(rate_matrix):
+    """
+    Solve the steady-state balance M n = 0 subject to sum(n) = 1 by replacing
+    the last equation with the normalization constraint. Avoids the precision
+    loss of eigendecomposition when rates span >15 orders of magnitude.
+    """
+    A = np.array(rate_matrix, dtype=float, copy=True)
+    A[-1, :] = 1.0
+    b = np.zeros(len(A))
+    b[-1] = 1.0
+    steady_state = np.maximum(np.linalg.solve(A, b), 0.0)
+    return steady_state / steady_state.sum()
 
 
 def steady_state_eig(rate_matrix):
@@ -454,19 +436,20 @@ class NLTESolver:
 
     def solve_steady_state(self):        
         rate_matrix = self.get_transition_rate_matrix()
+
+        np.fill_diagonal(rate_matrix, -np.sum(rate_matrix, axis=0) + np.diag(rate_matrix))
+        return steady_state_lin(rate_matrix)
+    
         #print("Does this matrix contain NaNs initially?")
         #print(rate_matrix)
-        if np.any(np.isnan(rate_matrix)):
+        '''if np.any(np.isnan(rate_matrix)):
             print("Yes there are NaN values here")
             print(self.environment)
             for process in self.processes:
                 process_matrix = process.get_transition_rate_matrix()
                 if np.any(np.isnan(process_matrix)):
                     print("NaNs are in", process.name, "matrix")
-                    print(process_matrix)
-        np.fill_diagonal(rate_matrix, -np.sum(rate_matrix, axis=0) + np.diag(rate_matrix))
-        return steady_state_eig(rate_matrix)
-    
+                    print(process_matrix)'''
     def solve(self, times):        
         rate_matrix = self.get_transition_rate_matrix()
         np.fill_diagonal(rate_matrix, -np.sum(rate_matrix, axis=0) + np.diag(rate_matrix))
@@ -522,13 +505,13 @@ class RadiativeProcess:
         self.states = states
         self.environment = environment
         self.A, self.arbsorbtion_rate, self.stimulated_emission_rate = self.get_einstein_rates()
+        self.beta = np.ones_like(self.A) # Sobolev escape probability of each line transition
         self.name = "Radiative"
 
     # calculates the naural decay, arbsorbtion rate and stimulated emission rate
     def get_einstein_rates(self):
         if 'He II' in self.states.all_names:
             A = get_A_rates_He(tuple(self.states.names)) * u.s**-1
-            #print(A)
         else:
             A = NLTE.atomic_data_loader.get_A_rates(
                                 self.states.primary_species,
@@ -548,7 +531,7 @@ class RadiativeProcess:
 
     def get_transition_rate_matrix(self):
         coeff_mat = np.zeros((len(self.states.all_names),len(self.states.all_names)))
-        coeff_mat[:len(self.states.names), :len(self.states.names)] = self.A + self.arbsorbtion_rate + self.stimulated_emission_rate
+        coeff_mat[:len(self.states.names), :len(self.states.names)] = self.beta * (self.A + self.arbsorbtion_rate + self.stimulated_emission_rate)
         return coeff_mat
     
 def _place_ionization(M, lo, up, rate):
@@ -731,7 +714,8 @@ def get_ionization_rates(states, spectrum):
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=RuntimeWarning)
             ionization_flux_article = u.sr * sigma * (spectrum(nu)/E)
-        ionization_rates.append(np.trapz(x=nu, y=ionization_flux_article).to(1/u.s).value) 
+        _trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+        ionization_rates.append(_trapz(ionization_flux_article, x=nu).to(1/u.s).value)
     return np.array(ionization_rates) * 4 * np.pi # TODO find out why the 16*pi is needed
 
 @lru_cache
@@ -919,7 +903,8 @@ def get_collision_strengths(select_state_names, T):
         # rate_matrix[i,f] on the other hand is the rate from f to i
         i_index = index.index(i)
         f_index = index.index(f)
-        rate = np.trapz(integrand(v_range, sigma), v_range).to(u.cm**3/u.s).value
+        _trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+        rate = _trapz(integrand(v_range, sigma), v_range).to(u.cm**3/u.s).value
         collision_strengths[f_index, i_index] = rate
         # Calculate the deexcitation rate from f to i
         # Easier to come down if lower multiplicity is lower, and if the energy difference greater
