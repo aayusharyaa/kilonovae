@@ -1,4 +1,5 @@
 import multiprocessing as mp
+import os
 import time
 from dataclasses import dataclass
 from functools import partial
@@ -9,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 from jax.scipy.interpolate import RegularGridInterpolator
 from astropy.modeling.physical_models import BlackBody
 from astropy.units import Quantity
@@ -376,11 +378,15 @@ class Photosphere:
         plt.show()
 
 
-    def visualize_source_function(self, line_wavelength=1033.014e-7, PHI=0):
-        fig, axes = plt.subplots(1,2, figsize=(12,3.5), sharex=True, sharey=True)
-    
-        v_phot_circle = plt.Circle((0, 0), self.v_phot/c, ec='w',ls='--', fill=False, alpha=1)
-        v_max_circle = plt.Circle((0, 0), self.v_max/c, ec='w', ls=':', fill=False, alpha=1)
+    def visualize_source_function(self, line_wavelength=1033.014e-7, PHI=0, show_tau=True):
+        """
+        Visualize the Sobolev optical depth tau (optional, `show_tau=True`) and the emitted
+        source-function contribution S_nu (1 - e^{-tau}) in the (z, p) plane for a single line.
+        """
+        n_panels = 2 if show_tau else 1
+        fig, axes = plt.subplots(1, n_panels, figsize=(5.5*n_panels, 3.0), sharex=True, sharey=True, squeeze=False)
+        axes = axes[0]
+        ax_tau, ax_S = axes if show_tau else (None, axes[0])
 
         p_list = np.linspace(0, self.v_max*self.t_d, 200)
         z_list = np.linspace(-self.v_max*self.t_d, self.v_max*self.t_d, 200)
@@ -407,64 +413,38 @@ class Photosphere:
             SOURCE_FUNC_GRID += self.S(line.nu_0, P, Z, R, V, ESC_PROB,
                                        line.g_upper, line.g_lower, line.n_upper, line.n_lower,
                                        line.velocity_grid, line.nu_0)
-            #def calc_source_term():
-            '''nu_max = (c/line_wavelength) / (1 - 0.5)
-            nu_min = (c/line_wavelength) / (1 + 0.5)
-            nu_grid = np.linspace(nu_min, nu_max, 200)
-            for nu in nu_grid:
-                # ratio of this frequency to transition rest frequency
-                delta = nu/line.nu_0
-                # calculate the location of the Sobolev resonance plane
-                z_plane = calc_z(p_list, self.t_d, delta)
-                z_indices = np.abs(z_list[:, None] - z_plane[None, :]).argmin(axis=0)
-                # for some reason I used to pass the escape probability for calculation of the source function.
-                
-                for i, j in enumerate(z_indices):
-                    r_res = calc_r(p_list[i], z_list[j])
-                    v_res = r_res/self.t_d
-                    SOURCE_FUNC_GRID[i, j] += self.S(nu, p_list[i], z_list[j], r_res, v_res, ESC_PROB[i,j],
-                                        line.g_upper, line.g_lower, line.n_upper,
-                                        line.n_lower, line.velocity_grid, line.nu_0)
-                # compute source function'''
 
         SOURCE_FUNC_GRID *= (1-np.exp(-TAU_GRID))
-            #calc_source_term()
-        img_tau = axes[0].imshow(TAU_GRID, extent=(-0.5, 0.5, 0, 0.5), #(z_min, zmax, p_min, p_max)
-                        cmap='gnuplot', origin='lower')
-        img_source_func = axes[1].imshow(SOURCE_FUNC_GRID, extent=(-0.5, 0.5, 0, 0.5), #(z_min, zmax, p_min, p_max)
-                        cmap='CMRmap', origin='lower')
-        # add respective colorbars
-        fig.colorbar(img_tau, ax=axes[0], fraction=0.023, pad=0.04) # makes the colorbar the same size as the plot
-        fig.colorbar(img_source_func, ax=axes[1], fraction=0.023, pad=0.04)
-        
-        # I have to define these circles again because matplotlib doesn't allow reusing artists
-        v_phot_circle2 = plt.Circle((0, 0), self.v_phot/c, ec='w',ls='--', fill=False, alpha=1)
-        v_max_circle2 = plt.Circle((0, 0), self.v_max/c, ec='w', ls=':', fill=False, alpha=1)
-        axes[0].add_artist(v_phot_circle)
-        axes[1].add_artist(v_phot_circle2)
-        axes[0].add_artist(v_max_circle)
-        axes[1].add_artist(v_max_circle2)
+
+        extent = (-self.v_max/c, self.v_max/c, 0, self.v_max/c) # (z_min, z_max, p_min, p_max) [c]
+        if show_tau:
+            img_tau = ax_tau.imshow(TAU_GRID, extent=extent, cmap='gnuplot', origin='lower')
+            fig.colorbar(img_tau, cax=make_axes_locatable(ax_tau).append_axes('right', size='3%', pad=0.08))
+            ax_tau.set_title(r'Sobolev Optical Depth - $\tau$')
+        img_source_func = ax_S.imshow(SOURCE_FUNC_GRID, extent=extent, cmap='CMRmap', origin='lower')
+        fig.colorbar(img_source_func, cax=make_axes_locatable(ax_S).append_axes('right', size='3%', pad=0.08),
+                     label=r'erg cm$^{-2}$ s$^{-1}$ Hz$^{-1}$ sr$^{-1}$')
 
         for ax in axes:
-            # I want to draw a horizontal line that marks the occulted region
-            # the line should start at the inner circle and terminate when it intersects the outer circle
-            # the intersection point is at
+            # matplotlib doesn't allow reusing artists, so create new circles per panel
+            ax.add_artist(plt.Circle((0, 0), self.v_phot/c, ec='w', ls='--', fill=False, alpha=1))
+            ax.add_artist(plt.Circle((0, 0), self.v_max/c, ec='w', ls=':', fill=False, alpha=1))
+            # horizontal line marking the occulted region behind the photosphere
             x_intersect = np.sqrt((self.v_max/c)**2 - (self.v_phot/c)**2)
-            # make it start on the left side of the circle instead of right
-            x_min = 0.5 - x_intersect
-            ax.axhline(y=self.v_phot/c, xmin=x_min, xmax=0.5, ls='--', c='w', lw=0.2)
-            #ax.text(x=-(self.v_phot + self.v_max)/(2*c), y=(self.v_phot)/(2*c), s='occulted', c='w',
-            #        rotation=45, va='center') #,ha='center'
-        axes[0].set_title(r'Sobolev Optical Depth - $\tau$')
-        axes[1].set_title(r"$S_{\nu}(1-e^{-\tau})$")
-        for ax in axes:
+            ax.hlines(y=self.v_phot/c, xmin=-x_intersect, xmax=0, ls='--', colors='w', lw=0.2)
             ax.set_xlabel("z - Observer Axis Coordinate [c]")
+        ax_S.set_title(r"$S_{\nu}(1-e^{-\tau})$")
         axes[0].set_ylabel("p - Impact Parameter [c]")
-        plt.tight_layout()
 
         epoch_days = (self.t_d * u.s).to('day').value
-        plt.suptitle(f"Epoch: $t= {epoch_days:.2f}$ days")
-        plt.savefig(f"visualize_source_function_epoch{epoch_days:.2f}.pdf", dpi=300)
+        plt.tight_layout()
+        fig.canvas.draw()
+        titles_top = max(ax.title.get_window_extent().y1 for ax in axes) / fig.bbox.height
+        plt.suptitle(f"Epoch: $t= {epoch_days:.2f}$ days", y=titles_top + 0.01, va='bottom')
+        os.makedirs("figures", exist_ok=True)
+        for extension in ("pdf", "png"):
+            plt.savefig(f"figures/visualize_source_function_epoch{epoch_days:.2f}{'_with_tau'*show_tau}.{extension}",
+                        dpi=300, bbox_inches='tight')
         plt.show()
         
 
@@ -578,7 +558,7 @@ class Photosphere:
 
 
     def calc_spectrum(self, start_wav=2_350*u.AA, end_wav=24_000*u.AA, n_points=1000):
-        """
+        r"""
         Calculates the spectrum and returns the wavelength grid, as well as F_\lambda
         """
 
@@ -622,7 +602,8 @@ class Photosphere:
         print(f"Time taken: {(time.time() - t_i):.3f} seconds for full spectrum calculation")
         #print("Took", t_i - time.time(), "to prepare F_lambda")
         #print("Returning now!")
-        return wavelength_grid, F_lambda.value
+        # reverse the order to make it ascending order in wavelength
+        return wavelength_grid[::-1], F_lambda.value[::-1]
 
 
 if __name__ == "__main__":
