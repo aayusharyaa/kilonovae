@@ -6,3 +6,9 @@ atomic data/
 atomic_data/
 **.png
 **.pdf
+__pycache__/
+.ipynb_checkpoints/
+.obsidian/
+.virtual_documents
+.vscode/
+.DS_Store
