@@ -36,11 +36,13 @@ def get_collisional_ionization_rates_strontium(states, T_e):
     cross_section_files = {f.split(".")[1]: f 
                            for f in os.listdir(dir_path)
                              if f.startswith("caxout")}
-    # ionization energy of Sr II in context of these calculations 
-    srII_IE = 10.93 * u.eV # NIST value is 11.03 iirc
+    # NIST Sr II -> Sr III ionization limit [eV]
+    srII_IE_ground = (88965.18 / u.cm).to(u.eV, equivalencies=u.spectral())
     T_e = T_e * u.K # assign unit to electron temperature
-    def get_cross_section_for_config(configuration):
-        # the cross sections are in the last 38 lines of the 
+    trapz_fn = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+
+    def get_cross_section_for_config(configuration, threshold_ev):
+        # the cross sections are in the last 38 lines of the file
         relevant_contents = tail(dir_path + cross_section_files[configuration], n=38).split("\n")
         # these are in two parts
         low_energy_subset = relevant_contents[1:15]
@@ -49,46 +51,51 @@ def get_collisional_ionization_rates_strontium(states, T_e):
         # define a method that can extract numbers from these lines
         def parse(line):
             nums = re.findall(r"[0-9.]+(?:[DE][+-]?[0-9]+)?", line)
-            # nums → ['1.02', '1.1894D+01', '1.1022D+01', '7.913']
-            u, sgfit, sg = nums[0], nums[1], nums[2]
-            return float(u), float(sgfit.replace("D","E")), float(sg.replace("D","E"))
+            # nums -> ['1.02', '1.1894D+01', '1.1022D+01', '7.913']
+            u_val, sgfit, sg = nums[0], nums[1], nums[2]
+            return float(u_val), float(sgfit.replace("D","E")), float(sg.replace("D","E"))
         
         # now parse them; the low energy and high energy have different formats
         low_energy_df = pd.DataFrame([parse(line) for line in low_energy_subset],
                                      columns=['E[IE]', 'sigma_fit', 'sigma'])
-        # E[IE] means energy in units of the ionization energy. So, 2.0 in this unit is 2.0 * 10.93 eV
-        # because in this table 10.93 eV is the ionization potential of Sr II (on NIST it's 11.03 eV but it's close)
+        # E[IE] is in units of that level's ionization energy
         high_energy_df = pd.DataFrame([parse(line) for line in high_energy_subset],
                                       columns=['E[IE]', 'E[eV]', 'sigma'])
-        # 'sigma' is in Mega barns
-        # there are entries in low_energy_df that are also in high_energy_df
-        # i want to keep only the low energy ones.
+        # 'sigma' is in Mega barns; keep only the low-energy grid where they overlap
         high_energy_filtered = high_energy_df[~high_energy_df['E[IE]'].isin(low_energy_df['E[IE]'])]
 
-        cross_sections_df = pd.concat([low_energy_df, high_energy_filtered], ignore_index=True)
+        cross_sections_df = pd.concat([low_energy_df, high_energy_filtered], ignore_index=True).sort_values('E[IE]')
 
-        energy_grid = cross_sections_df['E[IE]'].to_numpy() * srII_IE
-        cross_section = cross_sections_df['sigma'].to_numpy() * u.Mbarn
+        u_grid = np.concatenate([[1.0], cross_sections_df['E[IE]'].to_numpy()])
+        sig_mb = np.concatenate([[0.0], cross_sections_df['sigma'].to_numpy()])
+        energy_grid = u_grid * threshold_ev
+        cross_section = sig_mb * u.Mbarn
         return energy_grid, cross_section
+
+    def get_lotz_cross_section(threshold_ev):
+        """Lotz (1968) fallback for higher-lying Sr II levels without a Ballance caxout file."""
+        th_val = threshold_ev.to(u.eV).value
+        e_vals = th_val * np.geomspace(1.0, 100.0, 200)
+        sig_cm2 = 4.5e-14 * np.log(e_vals / th_val) / (e_vals * th_val)
+        return e_vals * u.eV, (sig_cm2 * u.cm**2).to(u.Mbarn)
     
     # in the nomenclature I've done for state names
     configurations = [name.split(' ')[0] for name in states.names]
     rate_matrix = np.zeros((len(states.all_names), len(states.all_names)))
     i = states.all_names.index("Sr III")
     for j in range(len(states.names)):
-        # energies in eV, cross section in Mbarn
-        energy_grid, cross_sections = get_cross_section_for_config(configurations[j])
-        # interpolate between values while integrating if needed; but I'm actually going to evaluate only at the points
-        # so this just to create a function mapping E -> sigma(E)
-        sigma = lambda E: interp1d(energy_grid.to('eV').value, cross_sections.to("Mbarn").value)(E) * u.Mbarn
-        v_to_E = lambda v: (const.m_e * v**2 / 2).to("eV") # speed to kinetic energy
-        electron_vel_distrib = lambda v: (const.m_e /(2*np.pi*const.k_B * T_e))**(3/2) * 4* np.pi * v**2 * np.exp(-const.m_e * v**2 /(2*const.k_B * T_e))
-        integrand = lambda v: electron_vel_distrib(v) * v * sigma(v_to_E(v))
-        # convert the energy grid to velocity grid
-        v_grid = np.sqrt(2*energy_grid/const.m_e)
-        rate = np.trapz(integrand(v_grid), v_grid).cgs.value
-        rate_matrix[i,j] = rate
-        #print(rate)
+        level_threshold = srII_IE_ground - states.energies[j].to(u.eV)
+        if configurations[j] in cross_section_files:
+            energy_grid, cross_sections = get_cross_section_for_config(configurations[j], level_threshold)
+        else:
+            energy_grid, cross_sections = get_lotz_cross_section(level_threshold)
+        v_grid = np.sqrt(2 * energy_grid / const.m_e)
+        electron_vel_distrib = (const.m_e / (2 * np.pi * const.k_B * T_e))**(3/2) \
+                               * 4 * np.pi * v_grid**2 \
+                               * np.exp(-const.m_e * v_grid**2 / (2 * const.k_B * T_e))
+        integrand = electron_vel_distrib * v_grid * cross_sections
+        rate = trapz_fn(integrand.cgs.value, v_grid.cgs.value)
+        rate_matrix[i, j] = rate
     return rate_matrix
 
 # bad code by Aayush
@@ -103,7 +110,8 @@ def get_collision_rates_mulholland(states, T_e):
     temp_grid = temp_cols.str.replace('+', 'E+').str.replace('-','E-') \
                     .to_numpy(dtype=float) # table was formatted as 1.00+03 instead of 1.00+E03
     # for a maxwellian temp distribution, \Upsilon_ij = \Upsilon_ji
-    upsilon_ij_grid = lambda i, j: dat.loc[j,i][temp_cols].apply(lambda x: x.replace('+', 'E+').replace('-', 'E-')).to_numpy(dtype=float)
+    # ADAS adf04 indexes transitions as (upper, lower), so always look up (max, min)
+    upsilon_ij_grid = lambda i, j: dat.loc[max(i, j), min(i, j)][temp_cols].apply(lambda x: x.replace('+', 'E+').replace('-', 'E-')).to_numpy(dtype=float)
     # for a given temperature T
     upsilon_ij = lambda i, j: np.interp(T_e, temp_grid, upsilon_ij_grid(i, j))
 
@@ -248,7 +256,8 @@ def get_collision_rates_Ralchenko(states, T):
 
         E_range = np.geomspace(-delta_E.to(u.eV).value, T_ev.value*1e2, 1000) * u.eV
         v_range = np.sqrt(2*E_range/const.m_e)
-        rate = np.trapz(integrand(v_range, sigma), v_range).cgs.value
+        _trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+        rate = _trapz(integrand(v_range, sigma), v_range).cgs.value
         rate_matrix[upper_index, lower_index] = rate
         # then canculate inverse deexcitation rates
         # Easier to come down if lower multiplicity is higher, and if the energy difference greater

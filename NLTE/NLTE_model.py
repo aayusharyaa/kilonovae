@@ -719,55 +719,102 @@ def get_ionization_rates(states, spectrum):
     return np.array(ionization_rates) * 4 * np.pi # TODO find out why the 16*pi is needed
 
 @lru_cache
-def get_ionization_rates_strontium(states, spectrum):
-    ionization_rates = []
-    def load_photoionization_SrII():
-        # in principle there's a file which contains the energy configuration etc. in order,
-        # in case I need to cross-match the states
-        # but that didn't matter here since the bottom 5 states in Sr II are well-separated.
-        data_path = "./atomic_data/photoionization/x3837.op_UPDATED"
-        with open(data_path) as f:
-            contents = f.readlines()
-            # I will read lines in the file and update the 'count' of the line number I start at
-            count = 0
-            while count <= len(contents) - 1:
-                i, NZ, NE, iSLP, twoJ, E_IP, N_points = np.loadtxt(data_path, skiprows=0, max_rows=1)
-                count += 1
-                if count >= len(contents):
-                    break
-                # i: some index
-                # NZ: no of protons, NE: no of electrons
-                # SLP are the spin, L quantum number, and parity.
-                # twoJ = 2J of the level; E_IP is the ionization potential from this specific level level.
-                # N_points is the length of the cross section table for that level 
-                dat = np.loadtxt(data_path, skiprows=count, max_rows=int(N_points))
-                count += int(N_points) # jump to the the next level
-                #print("Number of points:", N_points)
-                #
-                S, L, P = str(int(iSLP))
-                L = "SPDFGH"[int(L)]
-                # level names are e.g. 2D 3/2
-                level_name = S + L + ' ' + f'{int(twoJ)}/2'
-                #print("The level is:", level_name)
+def _load_dougan_photoionization_blocks(data_path="./atomic_data/photoionization/x3837.op_8Lvs"):
+    """
+    Parse Dougan et al. Sr II photoionization cross-section blocks once and cache them.
+    Each block has header: i NZ NE iSLP 2J E_IP[Ry] N_points, followed by N_points rows of (E_photon[Ry], sigma[Mb]).
+    """
+    blocks = []
+    with open(data_path) as f:
+        while True:
+            header = f.readline().split()
+            if len(header) < 7:
+                break
+            n_points = int(header[6])
+            dat = np.loadtxt(f, max_rows=n_points)
+            if len(dat) < 1:
+                break
+            slp = header[3]
+            blocks.append({
+                "index": int(header[0]),
+                "L": int(slp[1]),
+                "J": int(header[4]) / 2.0,
+                "threshold_ry": -float(header[5]),
+                "energy_ry": dat[:, 0],
+                "sigma_mb": dat[:, 1],
+            })
+    return blocks
 
-                # now compute the rate from the cross section
-                #print(dat)
-                if len(dat) < 1:
-                    break
-                # the ionization energy of Sr II is actually 8.107E-1 Rydbergs
-                # but in David's calculations it's slightly higher. I'm adjusting by rescaling
-                # all energies in his tables
-                rescale = 8.107E-1/8.608E-1
-                photon_energy = rescale * (dat[:,0] * consts.Ryd).to(u.eV, equivalencies=u.spectral())
-                cross_section = (dat[:,1] * u.Mbarn)
-                nu = photon_energy.to(u.Hz, equivalencies=u.spectral())
-                integrand = 4 * np.pi * u.sr * (spectrum(nu)/photon_energy) * cross_section
-                rate = np.trapz(x=nu, y=(integrand)).to(1/u.s).value
-                ionization_rates.append(rate)
-                #print("Calculated rate:", rate)
-    load_photoionization_SrII()
-    #ionization_rates[0] = ionization_rates[0] * 10
-    #print(ionization_rates)
+
+def _kramers_cross_section_srII(binding_ev, residual_charge=2.0, n_points=400, max_ratio=30.0):
+    """Kramers (hydrogenic, Gaunt=1) photoionization cross-section for high-lying Sr II levels (> ~7 eV)."""
+    rydberg_ev = 13.605693122994
+    hz_per_ev = 2.417989242e14
+    n_eff = residual_charge * np.sqrt(rydberg_ev / binding_ev)
+    energy_ev = binding_ev * np.geomspace(1.0, max_ratio, n_points)
+    sigma_cm2 = 7.906e-18 * n_eff / residual_charge**2 * (binding_ev / energy_ev) ** 3
+    return energy_ev * hz_per_ev, sigma_cm2
+
+
+@lru_cache
+def get_ionization_rates_strontium(states, spectrum):
+    """
+    Photoionization rates for Sr II -> Sr III:
+      * Dougan et al. (x3837.op_8Lvs) for the lowest 8 levels (< ~7 eV), with each block shifted
+        so its threshold aligns with that level's exact NIST ionization energy.
+      * Hydrogenic (Kramers) cross-sections for higher-lying levels (> ~7 eV).
+    """
+    from fractions import Fraction
+
+    rydberg_cm = 109737.31568160
+    rydberg_ev = 13.605693122994
+    hz_per_ev = 2.417989242e14
+    srII_ip_cm = 88965.18  # NIST Sr II -> Sr III ionization limit [cm^-1]
+    srII_ip_ev = (srII_ip_cm / u.cm).to(u.eV, equivalencies=u.spectral()).value
+    trapz_fn = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+
+    blocks = _load_dougan_photoionization_blocks()
+
+    # Parse (L, J) and NIST threshold [Ry] for each bound level in states
+    level_L, level_J, level_th_ry, level_th_ev = [], [], [], []
+    for name, E_ev in zip(states.names, states.energies.to(u.eV).value):
+        parts = name.split()
+        term = parts[1].replace("*", "")
+        level_L.append("SPDFGHIK".index(term[-1]))
+        level_J.append(float(Fraction(parts[2])))
+        bind_ev = srII_ip_ev - E_ev
+        level_th_ev.append(bind_ev)
+        level_th_ry.append(bind_ev / rydberg_ev)
+
+    # Match each Dougan block to its bound level by (L, J) and closest threshold energy
+    dougan_by_level = {}
+    for block in blocks:
+        candidates = [
+            idx for idx in range(len(states.names))
+            if level_L[idx] == block["L"] and np.isclose(level_J[idx], block["J"])
+        ]
+        if not candidates:
+            continue
+        best = min(candidates, key=lambda idx: abs(level_th_ry[idx] - block["threshold_ry"]))
+        if abs(level_th_ry[best] - block["threshold_ry"]) > 2e-3:
+            continue
+        # Shift block energy grid so its first point sits at this level's exact NIST threshold
+        energy_ry = block["energy_ry"] - (block["energy_ry"][0] - level_th_ry[best])
+        nu_hz = energy_ry * rydberg_ev * hz_per_ev
+        sigma_cm2 = block["sigma_mb"] * 1e-18
+        dougan_by_level[best] = (nu_hz, sigma_cm2)
+
+    ionization_rates = []
+    h_erg_s = consts.h.cgs.value
+    for idx in range(len(states.names)):
+        if idx in dougan_by_level:
+            nu_hz, sigma_cm2 = dougan_by_level[idx]
+        else:
+            nu_hz, sigma_cm2 = _kramers_cross_section_srII(level_th_ev[idx])
+        J_nu = spectrum(nu_hz * u.Hz).to("erg / (s Hz cm2 sr)").value
+        integrand = 4.0 * np.pi * (J_nu / (h_erg_s * nu_hz)) * sigma_cm2
+        rate = float(trapz_fn(integrand, nu_hz))
+        ionization_rates.append(rate)
     return np.array(ionization_rates)
 
 @lru_cache
